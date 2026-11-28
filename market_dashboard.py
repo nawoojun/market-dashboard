@@ -227,7 +227,7 @@ def fetch_tesouro_10y(start):
     """Tesouro Direto 공시: 고정금리 이표채(NTN-F) 중 잔존 10년에 가장 가까운 종목의 금리"""
     url = ("https://www.tesourotransparente.gov.br/ckan/dataset/df56aa42-484a-4a59-8184-7676580c81e3/"
            "resource/796d2059-14e9-44e3-80c9-2d9e30b405c1/download/PrecoTaxaTesouroDireto.csv")
-    df = pd.read_csv(io.BytesIO(_get(url, timeout=180).content), sep=";", decimal=",", encoding="latin-1")
+    df = pd.read_csv(io.BytesIO(_get(url, timeout=(30, 300), tries=2).content), sep=";", decimal=",", encoding="latin-1")
     df = df[df["Tipo Titulo"].str.contains("Prefixado") & df["Tipo Titulo"].str.contains("Semestrais")].copy()
     df["base"] = pd.to_datetime(df["Data Base"], dayfirst=True)
     df["venc"] = pd.to_datetime(df["Data Vencimento"], dayfirst=True)
@@ -237,6 +237,49 @@ def fetch_tesouro_10y(start):
     df["gap"] = ((df["venc"] - df["base"]).dt.days / 365.25 - 10).abs()
     best = df.loc[df.groupby("base")["gap"].idxmin()]
     return best.set_index("base")["rate"].sort_index()
+
+
+def fetch_anbima_ntnf():
+    """ANBIMA 국채 유통시장 일별 공시(가장 최근 영업일 1개 파일) — NTN-F 중 잔존 10년에 가장 가까운 종목의 지표금리"""
+    for back in range(0, 8):
+        day = TODAY - dt.timedelta(days=back)
+        if day.weekday() >= 5:
+            continue
+        try:
+            r = S.get(f"https://www.anbima.com.br/informacoes/merc-sec/arqs/ms{day:%y%m%d}.txt", timeout=(15, 60))
+        except Exception:
+            continue
+        if r.status_code != 200 or b"NTN-F" not in r.content:
+            continue
+        best = None
+        for line in r.content.decode("latin-1").splitlines():
+            c = line.split("@")
+            if len(c) > 7 and c[0] == "NTN-F":
+                ref, venc = pd.Timestamp(c[1]), pd.Timestamp(c[4])
+                gap = abs((venc - ref).days / 365.25 - 10)
+                rate = _ffnum(c[7].replace(",", "."))
+                if rate and (best is None or gap < best[0]):
+                    best = (gap, ref, rate)
+        if best:
+            return pd.Series([best[2]], index=[best[1]])
+    raise RuntimeError("ANBIMA 파일 없음")
+
+
+def fetch_br10y():
+    """브라질 10년: ① ANBIMA 최신값(가벼움, 매일) ② 이력이 부족할 때만 국고청 전체 파일(15MB, 느림)"""
+    out = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+    try:
+        out = fetch_anbima_ntnf()
+    except Exception as e:  # noqa
+        print("    [참고] ANBIMA:", str(e)[:60])
+    prev = PREV_DATA.get("BR10Y") or {}
+    if len(prev.get("t", [])) < 400:  # 이전 대시보드에 장기 이력이 없으면 한 번 받아 둠
+        try:
+            hist = fetch_tesouro_10y(LONG_START)
+            out = hist if out.empty else out.combine_first(hist)
+        except Exception as e:  # noqa
+            print("    [참고] 브라질 국고청 이력 실패:", str(e)[:60])
+    return out.sort_index()
 
 
 def fetch_customs(hs, years=EXPORT_YEARS):
@@ -329,15 +372,119 @@ def load_prev_dashboard():
         return {}
 
 
+PREV_DATA = {}
+MERGE_FROM = {"FG_KR": "2026-10-11", "BR10Y": None}  # 기록을 매일 이어 붙이는 지표(값: 이 날짜 이전 기록은 버림)
+
+
 def merge_prev(s, prev_data, key):
     """이번에 받은 값 + 이전 대시보드에 남아 있던 값(겹치면 새 값 우선)"""
     p = prev_data.get(key) or {}
     if not p.get("t"):
         return s
     old = pd.Series(p["v"], index=pd.to_datetime(p["t"], unit="D"))
+    if MERGE_FROM.get(key):
+        old = old[old.index >= pd.Timestamp(MERGE_FROM[key])]
     if s is None or len(s) == 0:
         return old
     return s.combine_first(old).sort_index()
+
+
+US_SECTORS = [("SPY", "S&P 500 (기준)"), ("XLK", "기술"), ("SMH", "반도체"), ("XLC", "커뮤니케이션"), ("XLY", "경기소비재"),
+              ("XLP", "필수소비재"), ("XLE", "에너지"), ("XLF", "금융"), ("XLV", "헬스케어"), ("XLI", "산업재"),
+              ("XLB", "소재"), ("XLRE", "부동산"), ("XLU", "유틸리티")]
+KR_SECTORS = [("069500", "KODEX 200 (기준)"), ("091160", "반도체"), ("266370", "IT하드웨어"), ("266360", "IT소프트웨어"),
+              ("305720", "2차전지"), ("091180", "자동차"), ("102960", "조선"), ("449450", "방산"), ("139230", "중공업"),
+              ("091170", "은행"), ("102970", "증권"), ("140700", "보험"), ("117700", "건설"), ("117680", "철강"),
+              ("117460", "에너지화학"), ("266420", "헬스케어"), ("244580", "바이오"), ("228790", "화장품"), ("300950", "게임"),
+              ("266390", "경기소비재"), ("266410", "필수소비재"), ("140710", "운송")]
+ETF_NAMES = {}
+
+
+def fetch_etf(sym):
+    """섹터 ETF 일별 종가(5년) + 상품명"""
+    p1 = int(dt.datetime(TODAY.year - 5, TODAY.month, 1).timestamp())
+    js = _get(f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(sym)}",
+              params={"period1": p1, "period2": int(time.time()), "interval": "1d"}).json()
+    r = js["chart"]["result"][0]
+    ETF_NAMES[sym.split(".")[0]] = r["meta"].get("longName") or r["meta"].get("shortName") or sym
+    off = r["meta"].get("gmtoffset", 0)
+    idx = pd.to_datetime([t + off for t in r["timestamp"]], unit="s").normalize()
+    s = pd.Series(r["indicators"]["quote"][0]["close"], index=idx, dtype=float)
+    return s.dropna().groupby(level=0).last().sort_index()
+
+
+NEWS_CATS = [("kr", "국내 증시", "코스피 OR 코스닥 OR 국내증시"), ("us", "미국·해외 증시", "뉴욕증시 OR 나스닥 OR 미국증시"),
+             ("rate", "금리·통화정책", "국채금리 OR 연준 OR 기준금리 OR 금통위"), ("fx", "환율", "환율 OR 원달러 OR 달러인덱스"),
+             ("cmd", "원자재·코인", "국제유가 OR 금값 OR 비트코인"), ("macro", "경제지표·정책", "물가 OR CPI OR 고용지표 OR 수출 OR GDP")]
+NEWS_MAJOR = {"연합뉴스", "연합인포맥스", "한국경제", "매일경제", "서울경제", "머니투데이", "이데일리", "조선비즈", "뉴스1", "뉴시스",
+              "헤럴드경제", "파이낸셜뉴스", "아시아경제", "조선일보", "중앙일보", "동아일보", "한겨레", "경향신문", "KBS 뉴스", "SBS 뉴스",
+              "MBC 뉴스", "YTN", "연합뉴스TV", "비즈워치", "뉴스핌", "한국일보", "이투데이", "인포스탁데일리", "데일리안", "머니S",
+              "한국경제TV", "SBS Biz", "MTN 머니투데이방송", "매경이코노미", "한경비즈니스", "전자신문", "국민일보", "세계일보",
+              "서울신문", "아주경제", "디지털타임스", "비즈니스포스트", "더벨", "조세일보", "블로터", "글로벌이코노믹", "EBN"}
+NEWS_RANK = ["연합뉴스", "연합인포맥스", "한국경제", "매일경제", "서울경제", "머니투데이", "이데일리", "조선비즈", "뉴스1", "뉴시스"]
+_NEWS_STOP = set("속보 단독 종합 오늘 내일 어제 이번 지난 올해 내년 주간 마감 장중 개장 출발 전망 분석 이유 가능성 우려 기대 관련 대한 위해 따른 "
+                 "통해 오전 오후 기록 소폭 대폭 연속 이틀 사흘 나흘 마켓 뉴스 시황 증시 시장 오늘의".split())
+
+
+def _news_tokens(t):
+    t = re.sub(r"\s-\s[^-]+$", "", t)
+    return {w for w in re.findall(r"[가-힣A-Za-z]{2,}|\d+(?:\.\d+)?%?", t) if w not in _NEWS_STOP}
+
+
+def cluster_news(items, top=5):
+    """비슷한 제목끼리 묶어 '이슈'로 만들고, 많이 보도된(언론사 수 기준) 순으로 정렬"""
+    import html as _h
+    from collections import Counter
+    items = [dict(i, title=_h.unescape(i["title"])) for i in items if not i["title"].startswith("[표]")]
+    major = [i for i in items if i["src"] in NEWS_MAJOR]
+    items = major if len(major) >= 5 else items
+    cl = []
+    for it in items:
+        tk = _news_tokens(it["title"])
+        best, bs = None, 0
+        for c in cl:
+            sc = len(tk & c["tk"]) / max(1, min(len(tk), len(c["tk"])))
+            if sc > bs:
+                best, bs = c, sc
+        if best and bs >= 0.34:
+            best["items"].append(it); best["tk"] |= tk
+        else:
+            cl.append({"items": [it], "tk": set(tk)})
+    cl.sort(key=lambda c: (-len({i["src"] for i in c["items"]}), -len(c["items"])))
+    out = []
+    for c in cl[:top]:
+        its = sorted(c["items"], key=lambda i: (NEWS_RANK.index(i["src"]) if i["src"] in NEWS_RANK else 99, -i["ts"]))
+        def clean(t):
+            for _ in range(3):
+                t = re.sub(r"\s+-\s+[^-]{1,20}$", "", t.strip())
+            return re.sub(r"[\s|]+$", "", t)
+        out.append({"title": clean(its[0]["title"]), "link": its[0]["link"], "src": its[0]["src"], "ts": max(i["ts"] for i in c["items"]),
+                    "n": len(c["items"]), "ns": len({i["src"] for i in c["items"]}),
+                    "more": [[clean(i["title"]), i["link"], i["src"]] for i in its[1:4]]})
+    return out
+
+
+def fetch_news():
+    """구글 뉴스 RSS(한국어) — 분야별 · 기간별(1일/7일) 주요 이슈"""
+    from email.utils import parsedate_to_datetime
+    res = {}
+    g = lambda s, tag: (re.search(rf"<{tag}[^>]*>([\s\S]*?)</{tag}>", s) or [None, ""])[1]
+    for key, name, q in NEWS_CATS:
+        res[key] = {}
+        for w in ("1d", "7d"):
+            try:
+                r = _get("https://news.google.com/rss/search", params={"q": f"{q} when:{w}", "hl": "ko", "gl": "KR", "ceid": "KR:ko"}, tries=2)
+                items = []
+                for m in re.findall(r"<item>([\s\S]*?)</item>", r.text):
+                    try:
+                        ts = parsedate_to_datetime(g(m, "pubDate")).timestamp()
+                    except Exception:
+                        ts = 0
+                    items.append({"title": g(m, "title"), "link": g(m, "link"), "src": g(m, "source"), "ts": ts})
+                res[key][w] = cluster_news(items)
+            except Exception as e:  # noqa
+                print("  [실패] 뉴스", name, w, str(e)[:60]); res[key][w] = []
+    return res
 
 
 def fetch_ff_calendar():
@@ -386,7 +533,7 @@ SOURCES = {
     "JP3Y": lambda: fetch_mof("3Y", LONG_START),
     "JP10Y": lambda: fetch_mof("10Y", LONG_START),
     "JP30Y": lambda: fetch_mof("30Y", LONG_START),
-    "BR10Y": lambda: fetch_tesouro_10y(LONG_START),
+    "BR10Y": fetch_br10y,
     "SELIC": lambda: fetch_bcb(432, dt.date(1999, 3, 5)),
     # 환율
     "USDKRW": first_ok(lambda: fetch_ecos("731Y001", "D", "0000001", LONG_START), lambda: fetch_yahoo("KRW=X", LONG_START)),
@@ -426,9 +573,17 @@ SOURCES = {
 
 def fetch_all():
     raw, status = {}, {}
+    PREV_DATA.update(load_prev_dashboard())
     for k, fn in SOURCES.items():
         print("수집:", k)
         raw[k], status[k] = with_cache(k, fn)
+        if k in MERGE_FROM:
+            raw[k] = merge_prev(raw[k], PREV_DATA, k)
+            if len(raw[k]) and status[k] == "실패":
+                status[k] = None
+        elif status[k] == "실패" and (PREV_DATA.get(k) or {}).get("t"):  # 실패하면 어제 대시보드 값으로 대체
+            raw[k] = merge_prev(None, PREV_DATA, k)
+            status[k] = "전일값"
     for name, hs in EXPORT_ITEMS:
         print("수집: 수출", name)
         raw["EXP_" + hs], status["EXP_" + hs] = with_cache("EXP_" + hs, lambda hs=hs: fetch_customs(hs))
@@ -466,9 +621,18 @@ def fetch_all():
             raw["PX_" + code] = fetch_yahoo(code + (".KS" if mk == "1" else ".KQ"), p3)
         except Exception:
             pass
-    prev = load_prev_dashboard()
-    for k in ("FG_KR",):
-        raw[k] = merge_prev(raw.get(k), prev, k)
+    for sym, _ in US_SECTORS + KR_SECTORS:
+        y = sym if not sym.isdigit() else sym + ".KS"
+        try:
+            raw["ETF_" + sym] = fetch_etf(y)
+        except Exception as e:  # noqa
+            print("  [실패] ETF", sym, str(e)[:50])
+            if (PREV_DATA.get("ETF_" + sym) or {}).get("t"):
+                raw["ETF_" + sym] = merge_prev(None, PREV_DATA, "ETF_" + sym)
+    try:
+        raw["_NEWS"] = fetch_news()
+    except Exception as e:  # noqa
+        print("  [실패] 뉴스:", e); raw["_NEWS"] = {}
     print(f"실적 일정: 미국 {len(us_earn)}건 · 한국 {len(kr_earn)}건 · 한국 컨센서스 {sum(1 for v in kr_cons.values() if v)}건")
     return raw, ff, fr, {k: v for k, v in status.items() if v}, us_earn, kr_earn, kr_cons
 
@@ -683,8 +847,13 @@ def build_charts(d):
         for k, n, c in lines:
             put(k); ser.append({"k": k, "n": n, "c": c, "w": 2.6})
         charts[cid] = {"title": title, "src": src, "series": ser, "dec": 2, "unit": "%"}
-        st = card_stats(d, main, "rate", 3 if main.startswith(("KR", "JP")) else 2, "%")
+        dec = 3 if main.startswith(("KR", "JP")) else 2
+        st = card_stats(d, main, "rate", dec, "%")
         st["main"] = [n for k, n, c in lines if k == main][0]
+        if len(lines) > 1:  # 만기 선택(3·10·30년)
+            charts[cid]["tn"] = 1
+            st["tn"] = [(k, n, card_stats(d, k, "rate", dec, "%")) for k, n, c in lines]
+            st["tn_def"] = main
         stats[cid] = st
     for cid, title, key, dec in FX_CARDS:
         put(key)
@@ -1278,27 +1447,110 @@ table.cal{width:100%;border-collapse:collapse;font-size:13px}
 .per.sm button{padding:3px 8px;font-size:11px}
 @media(max-width:700px){.detw{grid-template-columns:1fr}}
 .note{margin-top:30px;font-size:11.5px;color:var(--mute);line-height:1.7;border-top:1px solid var(--bd);padding-top:12px}
+/* 금리 만기 선택 */
+.shr{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.shr .lb{font-size:11.5px;font-weight:700;color:var(--mute)}
+.ptn{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.tn{display:inline-flex;border:1px solid var(--bd)}.tn button{border:0;border-right:1px solid var(--bd);background:var(--panel);color:var(--sub);font:inherit;font-size:11.5px;font-weight:600;padding:3px 9px;cursor:pointer}
+.tn button:last-child{border-right:0}.tn button.on{background:var(--acc);color:#fff}
+[hidden]{display:none!important}
+/* 주요 이슈 */
+.smp{margin-bottom:10px}
+.smg{display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));border-bottom:1px solid var(--bd2)}
+.sm1{padding:10px 14px;border-right:1px solid var(--bd2);border-bottom:1px solid var(--bd2);margin-bottom:-1px;line-height:1.35}
+.sm1 span{display:block;font-size:11.5px;color:var(--sub);font-weight:600}.sm1 span i{font-style:normal;color:var(--mute);font-weight:400;margin-left:5px;font-size:10.5px}
+.sm1 b{display:block;font-size:16px;font-weight:700;letter-spacing:-.3px;margin-top:2px}.sm1 em{font-style:normal;font-size:12px;font-weight:700}
+.sm1 small{display:inline-block;margin-top:4px;font-size:10.5px;font-weight:700;color:var(--c3);border:1px solid color-mix(in srgb,var(--c3) 50%,var(--panel));padding:0 5px;border-radius:2px}
+.sm1.hot{background:color-mix(in srgb,var(--c3) 7%,var(--panel))}
+.smn{display:flex;justify-content:space-between;gap:16px;padding:10px 14px;flex-wrap:wrap;font-size:12.5px}
+.smn ul{margin:4px 0 0;padding-left:18px;color:var(--sub)}.smn li{margin:2px 0}
+.fgl{display:flex;gap:14px;flex-wrap:wrap;align-items:flex-start;color:var(--sub)}.fgl b{margin-left:4px}
+.nl{list-style:none;margin:0;padding:0}.nl li{padding:10px 14px;border-bottom:1px solid var(--bd2)}.nl li:last-child{border-bottom:0}
+.nl a.h{color:var(--tx);text-decoration:none;font-weight:600;font-size:13.5px;line-height:1.45;display:flex;gap:8px}.nl a.h:hover{text-decoration:underline}
+.nl .rk{flex:none;width:18px;height:18px;display:grid;place-items:center;font-size:11px;font-weight:700;color:var(--sub);border:1px solid var(--bd);margin-top:1px}
+.nl li:first-child .rk{background:var(--hd);color:#fff;border-color:var(--hd)}
+.nl .meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:5px 0 0 26px;font-size:11.5px;color:var(--mute)}
+.nb{font-weight:700;color:var(--acc);border:1px solid color-mix(in srgb,var(--acc) 45%,var(--panel));padding:0 5px;border-radius:2px}.nb.big{background:var(--acc);color:#fff;border-color:var(--acc)}
+.nl .rel{border:0;background:none;color:var(--sub);font:inherit;font-size:11.5px;cursor:pointer;padding:0;text-decoration:underline}
+.rl{margin:6px 0 0 26px;border-left:2px solid var(--bd);padding-left:10px}.rl a{display:block;color:var(--sub);text-decoration:none;font-size:12.5px;padding:3px 0}.rl a:hover{color:var(--tx)}
+.rl small{margin-left:6px;color:var(--mute);font-size:11px}.nl .na{color:var(--mute)}
+/* 섹터 */
+.secp .ph{flex-wrap:wrap}
+.sect{overflow-x:auto}
+table.sec{width:100%;border-collapse:collapse;font-size:12.5px}
+.sec th{background:var(--bd2);color:var(--sub);font-size:11px;font-weight:700;padding:7px 6px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--bd)}
+.sec th[data-c]{cursor:pointer}.sec th[data-c]:hover{color:var(--tx)}.sec th.on{color:var(--tx);box-shadow:inset 0 -2px 0 var(--acc)}.sec th.on:after{content:" ▼";font-size:9px}
+.sec th.sn{text-align:left;padding-left:12px}
+.sec td{padding:6px 6px;border-bottom:1px solid var(--bd2);text-align:right;white-space:nowrap;font-weight:600}
+.sec td.sn{text-align:left;padding-left:12px;font-weight:400}.sec td.sn b{font-weight:700}.sec td.sn small{margin-left:6px;color:var(--mute);font-size:10.5px}
+.sec td.px{color:var(--sub);font-weight:500}.sec td.sc{font-weight:800;outline:1px solid var(--bd);outline-offset:-1px}
+.sec tbody tr{cursor:pointer}.sec tbody tr:hover td.sn{background:var(--bd2)}.sec tr.sel td.sn{box-shadow:inset 3px 0 0 var(--c2);background:var(--bd2)}
+.sec tr.bm td{cursor:default;border-bottom:1px solid var(--bd)}.sec tr.bm td.sn,.sec tr.bm td.px{background:var(--bg)}.sec tr.bm td.sn b{color:var(--sub)}
+.sec td.br{width:24%;min-width:90px;position:relative;padding:0 8px}.sec td.br i{position:absolute;top:50%;height:10px;margin-top:-5px}
+.sec td.br:before{content:"";position:absolute;left:50%;top:3px;bottom:3px;border-left:1px solid var(--bd)}
+.secc{border:0;border-top:1px solid var(--bd2);border-radius:0}.secc .scn{font-weight:600;color:var(--tx)}.secc .scn small{color:var(--mute);font-weight:400}.secc .plot{padding:4px 6px 4px 0}
+/* 주간 캘린더 */
+.ctl{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.wtabs{display:flex;gap:6px;flex-wrap:wrap}
+.wtabs button{border:1px solid var(--bd);background:var(--panel);color:var(--sub);font:inherit;font-size:13px;font-weight:700;padding:6px 12px;cursor:pointer;border-radius:2px;text-align:left}
+.wtabs button small{display:block;font-size:10.5px;font-weight:500;color:var(--mute)}
+.wtabs button.on{background:var(--hd);border-color:var(--hd);color:#fff}.wtabs button.on small{color:var(--hdsub)}
+.cfl{display:flex;gap:4px;align-items:center}
+.cfl button{border:1px solid var(--bd);background:var(--panel);color:var(--mute);font:inherit;font-size:12px;font-weight:600;padding:5px 10px;cursor:pointer;border-radius:2px;display:inline-flex;align-items:center;gap:6px}
+.cfl button:before{content:"";width:8px;height:8px;border:1.5px solid var(--bd)}
+.cfl button.on{color:var(--tx)}.cfl button[data-k=macro].on:before{background:var(--c1);border-color:var(--c1)}
+.cfl button[data-k=earn_kr].on:before{background:var(--c2);border-color:var(--c2)}.cfl button[data-k=earn_us].on:before{background:var(--c3);border-color:var(--c3)}
+.wk{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}.wk.w7{grid-template-columns:repeat(7,minmax(0,1fr))}
+.wdc{background:var(--panel);border:1px solid var(--bd);border-radius:3px;min-height:160px;min-width:0}
+.wdc.past{opacity:.55}.wdc.today{border-color:var(--acc);box-shadow:inset 0 3px 0 var(--acc)}
+.wdh{padding:8px 10px;border-bottom:1px solid var(--bd2);font-weight:700;font-size:13px}.wdh span{color:var(--mute);font-weight:600;margin-left:2px}
+.wdh em{font-style:normal;background:var(--acc);color:#fff;font-size:10.5px;padding:1px 6px;margin-left:6px;border-radius:2px}
+.emp{padding:12px 10px;color:var(--mute);font-size:12px}
+.cg{padding:6px 6px 4px;border-bottom:1px dashed var(--bd2)}.cg:last-child{border-bottom:0}
+.cgh{font-size:10.5px;font-weight:700;color:var(--mute);padding:0 4px 4px;letter-spacing:.02em}.cgh span{color:var(--sub)}
+.cg.macro .cgh{color:var(--c1)}.cg.earn_kr .cgh{color:var(--c2)}.cg.earn_us .cgh{color:color-mix(in srgb,var(--c3) 75%,var(--tx))}
+.cp{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 5px;width:100%;text-align:left;border:0;border-left:3px solid var(--bd);background:none;font:inherit;font-size:12px;color:var(--tx);padding:4px 6px;margin-bottom:2px;line-height:1.35}
+.cp.x{cursor:pointer}.cp.x:hover{background:var(--bd2)}
+.cg.macro .cp{border-left-color:color-mix(in srgb,var(--c1) 35%,var(--panel))}.cg.macro .cp.i3{border-left-color:var(--c1)}
+.cg.earn_kr .cp{border-left-color:color-mix(in srgb,var(--c2) 35%,var(--panel))}.cg.earn_kr .cp.i3,.cg.earn_kr .cp.i2{border-left-color:var(--c2)}
+.cg.earn_us .cp{border-left-color:color-mix(in srgb,var(--c3) 35%,var(--panel))}.cg.earn_us .cp.i3,.cg.earn_us .cp.i2{border-left-color:var(--c3)}
+.cp.i3 .nm{font-weight:700}.cp .t{font-weight:700;color:var(--sub);font-size:11px}
+.cp .f{font-size:9.5px;font-weight:700;border:1px solid var(--bd);padding:0 3px;color:var(--sub);border-radius:2px}.cp .f.KR{color:var(--acc);border-color:var(--acc)}
+.cp b{font-size:11px;font-weight:700;background:var(--fc);padding:0 4px;white-space:nowrap}
+.cp[data-more]{display:none}.cg.all .cp[data-more]{display:flex}
+.cmore{border:0;background:none;color:var(--sub);font:inherit;font-size:11.5px;font-weight:600;padding:3px 6px;cursor:pointer}
+.wks.no-macro .cg.macro,.wks.no-earn_kr .cg.earn_kr,.wks.no-earn_us .cg.earn_us{display:none}
+#drw{position:fixed;inset:0;z-index:50}.dbg{position:absolute;inset:0;background:rgba(10,20,40,.45)}
+.dbox{position:absolute;right:0;top:0;bottom:0;width:min(760px,100%);background:var(--bg);overflow-y:auto;box-shadow:-8px 0 30px rgba(0,0,0,.2)}
+.dx{position:sticky;top:0;float:right;margin:8px;width:34px;height:34px;border:1px solid var(--bd);background:var(--panel);color:var(--tx);font-size:20px;cursor:pointer;z-index:2}
+.dwt{padding:16px 16px 4px}.dwt small{display:block;color:var(--mute);font-size:12px}.dwt b{display:block;font-size:18px;margin:3px 0}.dwt span{font-size:12.5px;color:var(--sub)}
+.dwt span b{display:inline;font-size:12.5px;background:var(--fc);padding:0 4px}
+.dbox .detw{grid-template-columns:1fr}
+@media(max-width:1100px){.wk,.wk.w7{grid-template-columns:repeat(auto-fill,minmax(200px,1fr))}.wdc{min-height:0}.wdc.past{display:none}}
+@media(max-width:700px){.sec .px,.sec td.sn small{display:none}.sec td.br{display:none}.sec th.br{display:none}.sec td,.sec th{padding:6px 4px}.sec td.sn{position:sticky;left:0;background:var(--panel);z-index:1}
+.smg{grid-template-columns:repeat(2,1fr)}.wk,.wk.w7{grid-template-columns:1fr}.wdc:has(.emp){display:none}
+.wtabs{display:grid;grid-template-columns:repeat(3,1fr);width:100%}.wtabs button{padding:6px 8px;font-size:12.5px}.cfl{width:100%}.cfl button{flex:1;justify-content:center;padding:5px 4px}.tn button{padding:3px 7px}.dbox{top:8%;width:100%;border-radius:8px 8px 0 0}}
 @media(max-width:700px){.g2,.g3,.g4{grid-template-columns:1fr}.hd h1 span,.hd .live{display:none}.wrap{padding:4px 12px 40px}.hd .in,.nav .in,.tk .in{padding:0 12px}
 .cal .pv2,.cal .imp{display:none}.cal .n{width:auto}.qs div{padding:6px 8px}}
 """
 
 JS = r"""
-const PD={'1Y':365,'3Y':1096,'5Y':1826,'10Y':3653,'20Y':7305,'30Y':10958};
+const PD={'1M':31,'3M':92,'6M':183,'1Y':365,'3Y':1096,'5Y':1826,'10Y':3653,'20Y':7305,'30Y':10958};
 const fmt=(v,d)=>v.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
 const dstr=(t,full)=>{const d=new Date(t*864e5);const y=d.getUTCFullYear(),m=d.getUTCMonth()+1,dd=d.getUTCDate();return full?`${y}.${String(m).padStart(2,'0')}.${String(dd).padStart(2,'0')}`:`${y}.${String(m).padStart(2,'0')}`};
 function ticks(lo,hi,n){const sp=hi-lo||Math.abs(hi)||1;let st=sp/n;const mg=10**Math.floor(Math.log10(st)),e=st/mg;st=(e>=7.5?10:e>=3.5?5:e>=1.5?2:1)*mg;const a=[];for(let v=Math.ceil(lo/st)*st;v<=hi+st*1e-6;v+=st)a.push(+v.toPrecision(12));return{a,st}}
 function bs(a,x){let l=0,h=a.length-1;while(l<h){const m=(l+h+1)>>1;if(a[m]<=x)l=m;else h=m-1}return l}
 const NS='http://www.w3.org/2000/svg';
 function el(tag,at,par){const e=document.createElementNS(NS,tag);for(const k in at)e.setAttribute(k,at[k]);if(par)par.appendChild(e);return e}
-let CS;const cv=c=>c&&c.startsWith('--')?CS.getPropertyValue(c).trim():c;
+let CS,CLN=0;const cv=c=>c&&c.startsWith('--')?CS.getPropertyValue(c).trim():c;
 const FONT="Pretendard,'Malgun Gothic',sans-serif";
 function draw(card){
  const id=card.dataset.id,cfg=CH[id],per=card.dataset.p||card.closest('[data-p]').dataset.p,box=card.querySelector('.plot');
  const W=box.clientWidth,H=+box.dataset.h; if(!W)return;
  const K={grid:cv('--grid'),axis:cv('--axis'),pos:cv('--up'),neg:cv('--dn'),panel:cv('--panel'),badge:cv('--badge'),tx:cv('--tx')};
- const tmax=Math.max(...cfg.series.map(s=>{const t=DATA[s.k].t;return t.length?t[t.length-1]:-1e9}));
+ const tn=cfg.tn?card.dataset.tn:null,SER=cfg.series.filter(s=>!tn||s.step||s.k===tn);
+ const tmax=Math.max(...SER.map(s=>{const t=(DATA[s.k]||{t:[]}).t;return t.length?t[t.length-1]:-1e9}));
  const t0=tmax-PD[per];
- const S=cfg.series.map(s=>{const D=DATA[s.k];if(!D.t.length)return null;let i=D.t.findIndex(x=>x>=t0);if(i<0)return null;if(s.step&&i>0)i--;return{...s,col:cv(s.c),t:D.t.slice(i),v:D.v.slice(i)}}).filter(Boolean);
+ const S=SER.map(s=>{const D=DATA[s.k];if(!D||!D.t.length)return null;let i=D.t.findIndex(x=>x>=t0);if(i<0)return null;if(s.step&&i>0)i--;let v=D.v.slice(i);if(cfg.rebase&&v[0])v=v.map(x=>x/v[0]*100);return{...s,col:cv(s.c),t:D.t.slice(i),v}}).filter(Boolean);
  box.innerHTML='';if(!S.length){box.innerHTML=`<div style="height:${H}px;display:grid;place-items:center;color:${K.axis};font-size:12px">데이터 없음</div>`;return}
  let x0=Math.min(...S.map(s=>Math.max(s.t[0],t0))),x1=tmax;if(x1-x0<20)x0=x1-20;
  let lo=Infinity,hi=-Infinity;for(const s of S)for(let i=0;i<s.t.length;i++){if(s.t[i]<x0&&!s.step)continue;lo=Math.min(lo,s.v[i]);hi=Math.max(hi,s.v[i])}
@@ -1314,10 +1566,11 @@ function draw(card){
   const tx=el('text',{x:W-2,y:y+4,'text-anchor':'end','font-size':10.5,fill:K.axis,'font-family':FONT},svg);tx.textContent=fmt(v,yd)}
  const yrs=(x1-x0)/365.25,dx0=new Date(x0*864e5),y0=dx0.getUTCFullYear(),y1=new Date(x1*864e5).getUTCFullYear();
  const xt=[],mx=Math.max(2,Math.floor(pw/60));if(yrs>2.5){const st=[1,2,5,10].find(k=>yrs/k<=mx)||10;for(let y=Math.ceil(y0/st)*st;y<=y1;y+=st){const t=Date.UTC(y,0,1)/864e5;if(t>=x0)xt.push([t,String(y)])}}
+ else if(x1-x0<130){const st=(x1-x0)<45?7:14;const a=new Date(x0*864e5);let t=x0+((8-a.getUTCDay())%7);for(;t<=x1;t+=st){const q=new Date(t*864e5);xt.push([t,String(q.getUTCMonth()+1).padStart(2,'0')+'.'+String(q.getUTCDate()).padStart(2,'0')])}}
  else{const st=[1,2,3,6].find(k=>yrs*12/k<=mx)||6;let y=y0,m=dx0.getUTCMonth()+1;while(true){const t=Date.UTC(y,m,1)/864e5;if(t>x1)break;if((m)%st===0&&t>=x0)xt.push([t,String(y).slice(2)+'.'+String(m+1).padStart(2,'0')]);m++;if(m>11){m=0;y++}}}
  for(const [t,lab] of xt){const x=X(t);el('line',{x1:x,x2:x,y1:T,y2:T+ph,stroke:K.grid},svg);const tx=el('text',{x,y:H-5,'text-anchor':'middle','font-size':10.5,fill:K.axis,'font-family':FONT},svg);tx.textContent=lab}
  el('line',{x1:L,x2:L+pw,y1:T+ph,y2:T+ph,stroke:K.axis,'stroke-width':.8},svg);
- const clip='c'+id;const cp=el('clipPath',{id:clip},el('defs',{},svg));el('rect',{x:L,y:0,width:pw,height:H},cp);
+ const clip='c'+id+'_'+(++CLN);const cp=el('clipPath',{id:clip},el('defs',{},svg));el('rect',{x:L,y:0,width:pw,height:H},cp);
  const g=el('g',{'clip-path':`url(#${clip})`},svg);
  for(const [a,b,c,o] of (cfg.bands||[])){const ya=Y(Math.min(b,hi)),yb=Y(Math.max(a,lo));if(yb>ya)el('rect',{x:L,y:ya,width:pw,height:yb-ya,fill:cv(c),opacity:o},g)}
  for(const [v,lab] of (cfg.refs||[])){if(v<lo||v>hi)continue;el('line',{x1:L,x2:L+pw,y1:Y(v),y2:Y(v),stroke:K.axis,'stroke-dasharray':'4 3','stroke-width':.8,opacity:.8},g)}
@@ -1353,26 +1606,73 @@ function draw(card){
 function drawSec(sec){sec.querySelectorAll('.panel[data-id]:not(.dp)').forEach(draw)}
 function drawAll(){CS=getComputedStyle(document.documentElement);document.querySelectorAll('section[data-p]').forEach(drawSec)}
 try{const th=localStorage.getItem('theme');if(th)document.documentElement.dataset.theme=th}catch(e){}
-document.getElementById('thm').onclick=()=>{const r=document.documentElement,n=r.dataset.theme==='dark'?'light':'dark';r.dataset.theme=n;try{localStorage.setItem('theme',n)}catch(e){}drawAll()};
+document.getElementById('thm').onclick=()=>{const r=document.documentElement,n=r.dataset.theme==='dark'?'light':'dark';r.dataset.theme=n;try{localStorage.setItem('theme',n)}catch(e){}drawAll();document.querySelectorAll('.secc,#drw:not([hidden]) .panel[data-id],.cal tr.det:not([hidden]) .panel[data-id]').forEach(draw)};
 document.querySelectorAll('section[data-p]').forEach(sec=>{
  let saved=null;try{saved=localStorage.getItem('p_'+sec.id)}catch(e){}
  if(saved&&PD[saved]&&sec.querySelector(`.per button[data-v="${saved}"]`))sec.dataset.p=saved;
  sec.querySelectorAll('.per button').forEach(b=>{b.classList.toggle('on',b.dataset.v===sec.dataset.p);
   b.onclick=()=>{sec.dataset.p=b.dataset.v;sec.querySelectorAll('.per button').forEach(x=>x.classList.toggle('on',x===b));try{localStorage.setItem('p_'+sec.id,b.dataset.v)}catch(e){}CS=getComputedStyle(document.documentElement);drawSec(sec)}})});
 drawAll();
-document.querySelectorAll('.cal tr.ev.x').forEach(tr=>tr.addEventListener('click',()=>{const det=tr.nextElementSibling;const open=det.hidden;det.hidden=!open;tr.classList.toggle('open',open);
- if(open){CS=getComputedStyle(document.documentElement);det.querySelectorAll('.panel[data-id]').forEach(draw)}}));
-document.querySelectorAll('.dp .per button').forEach(b=>b.addEventListener('click',ev=>{ev.stopPropagation();const p=b.closest('.dp');p.dataset.p=b.dataset.v;p.querySelectorAll('.per button').forEach(x=>x.classList.toggle('on',x===b));CS=getComputedStyle(document.documentElement);draw(p)}));
+const RCS=()=>{CS=getComputedStyle(document.documentElement)};
+const tplDet=i=>{const t=document.getElementById('cd_'+i);return t?t.content.cloneNode(true):null};
+document.querySelectorAll('.cal tr.ev.x').forEach(tr=>tr.addEventListener('click',()=>{const det=tr.nextElementSibling;const open=det.hidden;
+ if(open&&!det.dataset.f){const f=tplDet(det.dataset.i);if(f){f.querySelector('.dwt')?.remove();det.firstElementChild.appendChild(f)}det.dataset.f=1}
+ det.hidden=!open;tr.classList.toggle('open',open);if(open){RCS();det.querySelectorAll('.panel[data-id]').forEach(draw)}}));
+document.addEventListener('click',ev=>{const b=ev.target.closest('.dp .per button[data-v]');if(!b)return;ev.stopPropagation();const p=b.closest('.dp');p.dataset.p=b.dataset.v;p.querySelectorAll('.per button').forEach(x=>x.classList.toggle('on',x===b));RCS();draw(p)});
+// 금리: 만기 선택
+function setTn(card,k){if(!k)return;card.dataset.tn=k;card.querySelectorAll('[data-tk]').forEach(e=>e.hidden=e.dataset.tk!==k);card.querySelectorAll('[data-lk]').forEach(e=>{const s=CH[card.dataset.id].series.find(x=>x.k===e.dataset.lk);e.hidden=!(s.step||s.k===k)});
+ card.querySelectorAll('.tn button').forEach(b=>b.classList.toggle('on',b.dataset.k===k));RCS();draw(card)}
+const tnSec=document.querySelector('#rates .tns');
+function setTnAll(t){tnSec.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));document.querySelectorAll('#rates .panel[data-tn]').forEach(c=>{const b=c.querySelector(`.tn button[data-t="${t}"]`);if(b)setTn(c,b.dataset.k)});try{localStorage.setItem('tenor',t)}catch(e){}}
+document.querySelectorAll('#rates .tn button').forEach(b=>b.addEventListener('click',()=>setTn(b.closest('.panel'),b.dataset.k)));
+tnSec.querySelectorAll('button').forEach(b=>b.onclick=()=>setTnAll(b.dataset.t));
+try{const t=localStorage.getItem('tenor');if(t&&t!=='10')setTnAll(t)}catch(e){}
+// 일정: 보기 전환 · 주 선택 · 종류 필터 · 상세 창
+document.querySelectorAll('#cview button').forEach(b=>b.onclick=()=>{document.querySelectorAll('#cview button').forEach(x=>x.classList.toggle('on',x===b));document.getElementById('cv_week').hidden=b.dataset.v!=='week';document.getElementById('cv_list').hidden=b.dataset.v!=='list';try{localStorage.setItem('cview',b.dataset.v)}catch(e){}});
+try{const v=localStorage.getItem('cview');if(v==='list')document.querySelector('#cview button[data-v=list]').click()}catch(e){}
+document.querySelectorAll('.wtabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.wtabs button').forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('.wk').forEach(w=>w.hidden=w.dataset.w!==b.dataset.w)});
+document.querySelectorAll('.cfl button').forEach(b=>b.onclick=()=>{b.classList.toggle('on');document.querySelector('.wks').classList.toggle('no-'+b.dataset.k,!b.classList.contains('on'))});
+document.querySelectorAll('.cmore').forEach(b=>b.onclick=()=>{b.closest('.cg').classList.add('all');b.remove()});
+const drw=document.getElementById('drw');
+function openDrw(i){const f=tplDet(i);if(!f)return;const dc=drw.querySelector('.dc');dc.innerHTML='';dc.appendChild(f);drw.hidden=false;document.body.style.overflow='hidden';RCS();dc.querySelectorAll('.panel[data-id]').forEach(draw)}
+function closeDrw(){drw.hidden=true;document.body.style.overflow=''}
+document.querySelectorAll('.cp.x').forEach(b=>b.onclick=()=>openDrw(b.dataset.i));
+drw.querySelector('.dbg').onclick=closeDrw;drw.querySelector('.dx').onclick=closeDrw;document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!drw.hidden)closeDrw()});
+// 주요 이슈
+document.querySelectorAll('#nwin button').forEach(b=>b.onclick=()=>{document.querySelectorAll('#nwin button').forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('.nl').forEach(o=>o.hidden=o.dataset.w!==b.dataset.w)});
+document.querySelectorAll('.nl .rel').forEach(b=>b.onclick=()=>{const r=b.closest('li').querySelector('.rl');r.hidden=!r.hidden;b.textContent=r.hidden?'관련 기사 ▾':'접기 ▴'});
+// 섹터
+function secPaint(p){const tb=p.querySelector('table.sec'),m=p.dataset.m||'a',c=tb.dataset.sort,ths=[...tb.tHead.rows[0].cells],cols=ths.map(th=>th.dataset.c),rows=[...tb.tBodies[0].rows],val=(r,ci)=>r.cells[ci].dataset[m];
+ ths.forEach(th=>th.classList.toggle('on',th.dataset.c===c));
+ cols.forEach((col,ci)=>{if(!col)return;let mx=0;rows.forEach(r=>{const s=val(r,ci);if(s)mx=Math.max(mx,Math.abs(+s))});
+  rows.forEach(r=>{const td=r.cells[ci],s=val(r,ci);td.classList.toggle('sc',col===c);if(!s){td.textContent='-';td.style.background='';td.className=td.className.replace(/ ?(up|dn)/g,'');return}
+   const v=+s,a=mx?Math.min(1,Math.abs(v)/mx):0;td.textContent=(v>0?'+':'')+v.toFixed(2)+'%';
+   td.style.background=Math.abs(v)<0.005?'':`color-mix(in srgb,var(${v>0?'--up':'--dn'}) ${Math.round(8+a*40)}%,var(--panel))`})});
+ const ci=cols.indexOf(c),bm=rows.filter(r=>r.classList.contains('bm')),ot=rows.filter(r=>!r.classList.contains('bm'));
+ ot.sort((a,b)=>(val(b,ci)===''?-1e9:+val(b,ci))-(val(a,ci)===''?-1e9:+val(a,ci)));bm.concat(ot).forEach(r=>tb.tBodies[0].appendChild(r));
+ let mx=0;rows.forEach(r=>{const s=val(r,ci);if(s)mx=Math.max(mx,Math.abs(+s))});
+ rows.forEach(r=>{const s=val(r,ci),bc=r.querySelector('td.br');if(!s){bc.innerHTML='';return}const v=+s,w=mx?Math.abs(v)/mx*50:0;bc.innerHTML=`<i style="${v>=0?'left':'right'}:50%;width:${w}%;background:var(${v>=0?'--up':'--dn'})"></i>`})}
+function secPick(p,tr){const ch=p.querySelector('.secc'),cfg=CH[ch.dataset.id];if(tr.classList.contains('bm'))return;cfg.series[1].k=tr.dataset.k;cfg.series[1].n=tr.dataset.n;
+ p.querySelectorAll('tbody tr').forEach(r=>r.classList.toggle('sel',r===tr));ch.querySelector('.scn').innerHTML=`<b style="color:var(--c2)">${tr.dataset.n}</b> vs <span style="color:var(--cp)">${cfg.series[0].n}</span> <small>(시작=100)</small>`;RCS();draw(ch)}
+document.querySelectorAll('.secp').forEach(p=>{const tb=p.querySelector('table.sec');
+ tb.querySelectorAll('th[data-c]').forEach(th=>th.onclick=()=>{tb.dataset.sort=th.dataset.c;secPaint(p)});
+ p.querySelectorAll('.mode button').forEach(b=>b.onclick=()=>{p.dataset.m=b.dataset.m;p.querySelectorAll('.mode button').forEach(x=>x.classList.toggle('on',x===b));secPaint(p)});
+ tb.querySelectorAll('tbody tr').forEach(tr=>tr.onclick=()=>secPick(p,tr));
+ secPaint(p);const top=tb.querySelector('tbody tr:not(.bm)');if(top)secPick(p,top)});
 document.querySelectorAll('.calp .more').forEach(b=>b.addEventListener('click',()=>{const tb=b.closest('.calp');const open=b.dataset.open!=='1';b.dataset.open=open?'1':'0';
  tb.querySelectorAll('tr[data-more]').forEach(tr=>tr.classList.toggle('showmore',open));b.textContent=open?'접기 ▴':`나머지 ${b.dataset.n}건 더 보기 ▾`}));
 const navs=[...document.querySelectorAll('.nav a')];const io=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting)navs.forEach(a=>a.classList.toggle('on',a.getAttribute('href')==='#'+e.target.id))})},{rootMargin:'-40% 0px -55% 0px'});
 document.querySelectorAll('section').forEach(x=>io.observe(x));
-let rt;window.addEventListener('resize',()=>{clearTimeout(rt);rt=setTimeout(()=>{drawAll();document.querySelectorAll('.cal tr.det:not([hidden]) .panel[data-id]').forEach(draw)},150)});
+let rt;window.addEventListener('resize',()=>{clearTimeout(rt);rt=setTimeout(()=>{drawAll();document.querySelectorAll('.cal tr.det:not([hidden]) .panel[data-id],#drw:not([hidden]) .panel[data-id],.secc').forEach(draw)},150)});
 """
 
 
 def _esc(s):
     return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _attr(s):
+    return _esc(s).replace('"', "&quot;")
 
 
 def seg(opts):
@@ -1414,6 +1714,23 @@ def card_html(cid, cfg, st, h, kind):
         if st.get("comp"):
             head += '<div class="fgc">' + "".join(f'<span>{cn.get(k, k)} <b class="{_fg_cls(v)}">{v:.0f}</b></span>' for k, v in st["comp"].items() if isinstance(v, (int, float))) + "</div>"
         return f'<div class="panel" data-id="{cid}">{head}<div class="body"><div class="plot" data-h="{h}"></div></div></div>'
+    if kind == "market" and st.get("tn"):
+        btn = "".join(f'<button data-k="{k}" data-t="{re.sub(r"[^0-9]", "", n)}"{" class=on" if k == st["tn_def"] else ""}>{n}</button>' for k, n, _ in st["tn"])
+        pv = qs = dts = ""
+        for k, n, x in st["tn"]:
+            hid = "" if k == st["tn_def"] else " hidden"
+            pv += f'<div data-tk="{k}"{hid}><b>{x["last"]}</b><small>{_esc(n)} · 최근</small></div>'
+            qs += f'<div class="qs" data-tk="{k}"{hid}>' + "".join(f"<div><span>{a}</span>{_arrow(c, b)}</div>" for a, b, c in x["ch"]) + "</div>"
+            dts += f'<span data-tk="{k}"{hid}>{x["date"]}</span>'
+        head = (f'<div class="ph"><div class="pt"><span class="ptn">{_esc(cfg["title"])}<span class="tn">{btn}</span></span><small>{_esc(cfg["src"])} · {dts}</small></div>'
+                f'<div class="pv">{pv}</div></div>{qs}')
+        leg = '<div class="legend">'
+        for x in cfg["series"]:
+            hid = "" if x.get("step") or x["k"] == st["tn_def"] else " hidden"
+            dash = "border-top-style:dashed;" if x.get("dash") else ""
+            leg += f'<span data-lk="{x["k"]}"{hid}><em style="border-color:{_cvar(x["c"])};{dash}"></em>{_esc(x["n"])}</span>'
+        leg += "</div>"
+        return f'<div class="panel" data-id="{cid}" data-tn="{st["tn_def"]}">{head}<div class="body">{leg}<div class="plot" data-h="{h}"></div></div></div>'
     if kind == "market":
         qs = "".join(f"<div><span>{a}</span>{_arrow(c, b)}</div>" for a, b, c in st["ch"])
         main = f'{_esc(st["main"])} · ' if st.get("main") else ""
@@ -1459,14 +1776,7 @@ def _cal_table(items, cols_pv, cols_fc, folded=None):
                     f'<td class="nm">{_esc(e["name"])}{sub}</td><td class="imp">{imp}</td><td class="n pv2">{pv}</td><td class="n">{fc}</td>'
                     f'<td class="ar">{"›" if has else ""}</td></tr>')
         if has:
-            kv = "".join(f"<tr><td>{_esc(a)}</td><td>{_esc(b)}</td><td>{_esc(c)}</td></tr>" for a, b, c in e.get("rows", []))
-            h = e.get("rows_hdr", ["항목", "값", "비고"])
-            per = e.get("per", "3Y")
-            charts = "".join(f'<div class="panel dp" data-id="cal_{i}_{j}" data-p="{per}"><div class="dph"><span>{_esc(ch[0][1])}</span>'
-                             f'<div class="per sm">' + "".join(f'<button data-v="{o}"{" class=on" if o == per else ""}>{o.replace("Y", "년")}</button>' for o in ("1Y", "3Y", "5Y")) +
-                             f'</div></div><div class="plot" data-h="190"></div></div>' for j, ch in enumerate(e.get("charts", [])))
-            rows.append(f'<tr class="det" hidden><td colspan="7"><div class="detw"><table class="kv"><thead><tr><th>{h[0]}</th><th>{h[1]}</th><th>{h[2]}</th></tr></thead>'
-                        f'<tbody>{kv}</tbody></table><div class="dcharts">{charts}</div></div></td></tr>')
+            rows.append(f'<tr class="det" hidden data-i="{i}"><td colspan="7"></td></tr>')
     nf = sum(fold.values())
     more = f'<button class="more" data-n="{nf}">나머지 {nf}건 더 보기 ▾</button>' if nf else ""
     return ('<div class="calp"><table class="cal"><thead><tr><th>시간(KST)</th><th>국가</th><th>일정</th><th class="imp">중요도</th>'
@@ -1508,6 +1818,221 @@ def calendar_charts(ev, d, charts, data):
                                       "unit": "", "zero": 1 if any(x["bar"] for x in ser) else 0, "monthly": 1 if monthly else 0}
 
 
+# ----- 섹터 ETF -----
+SEC_PER = [("1D", "1일"), ("1W", "1주"), ("1M", "1개월"), ("3M", "3개월"), ("YTD", "연초"), ("1Y", "1년")]
+
+
+def _ret_table(s):
+    s = s.dropna()
+    if len(s) < 5:
+        return None
+    e, p = s.index[-1], s.iloc[-1]
+    r = {"1D": p / s.iloc[-2] - 1}
+    for k, days in (("1W", 7), ("1M", 30), ("3M", 91), ("1Y", 365)):
+        b = asof(s, e - pd.Timedelta(days=days)) if s.index[0] <= e - pd.Timedelta(days=days) else np.nan
+        r[k] = None if pd.isna(b) or not b else p / b - 1
+    py = s[s.index < pd.Timestamp(e.year, 1, 1)]
+    r["YTD"] = p / py.iloc[-1] - 1 if len(py) else None
+    return {"px": p, "date": e, "r": r}
+
+
+def sector_html(d, charts, data):
+    out = []
+    for cid, title, lst, src, dec in (("sec_us", "미국 섹터", US_SECTORS, "SPDR Select Sector · VanEck(반도체)", 2),
+                                      ("sec_kr", "한국 섹터", KR_SECTORS, "KODEX · TIGER · PLUS ETF", 0)):
+        rows, bm = [], None
+        for i, (sym, name) in enumerate(lst):
+            k = "ETF_" + sym
+            data[k] = pack(d.get(k, pd.Series(dtype=float)), True, 2)
+            rt = _ret_table(d.get(k, pd.Series(dtype=float)))
+            if i == 0:
+                bm = rt
+            rows.append((sym, name, k, rt))
+        dates = [rt["date"] for *_, rt in rows if rt]
+        asof_txt = max(dates).strftime("%y.%m.%d") if dates else "-"
+        tr = []
+        for i, (sym, name, k, rt) in enumerate(rows):
+            nm = name.replace(" (기준)", "")
+            cells = ""
+            for pk, _ in SEC_PER:
+                a = rt["r"].get(pk) if rt else None
+                b = bm["r"].get(pk) if bm else None
+                av = "" if a is None else f"{a * 100:.2f}"
+                xv = "" if a is None or b is None else f"{(a - b) * 100:.2f}"
+                cells += f'<td class="hv" data-a="{av}" data-x="{xv}"></td>'
+            px = f'{rt["px"]:,.{dec}f}' if rt else "-"
+            tr.append(f'<tr class="{"bm" if i == 0 else ""}" data-k="{k}" data-n="{_esc(nm)}"><td class="sn"><b>{_esc(nm)}</b><small>{sym}</small></td>'
+                      f'<td class="px">{px}</td>{cells}<td class="br"></td></tr>')
+        head = "".join(f'<th data-c="{pk}"{" class=on" if pk == "1M" else ""}>{lab}</th>' for pk, lab in SEC_PER)
+        bname = lst[0][1].replace(" (기준)", "")
+        first = lst[1]
+        charts[cid] = {"title": title, "src": src, "dec": 1, "unit": "", "rebase": 1,
+                       "series": [{"k": "ETF_" + lst[0][0], "n": bname, "c": GRAY, "w": 1.8, "dash": "5 3"},
+                                  {"k": "ETF_" + first[0], "n": first[1], "c": BLUE, "w": 2.6}]}
+        pers = "".join(f'<button data-v="{v}"{" class=on" if v == "1Y" else ""}>{lab}</button>'
+                       for v, lab in (("1M", "1개월"), ("3M", "3개월"), ("6M", "6개월"), ("1Y", "1년"), ("3Y", "3년"), ("5Y", "5년")))
+        out.append(
+            f'<div class="panel secp"><div class="ph"><div class="pt">{title}<small>{src} · {asof_txt} 종가 · 기준 {bname}</small></div>'
+            f'<div class="per sm mode"><button data-m="a" class="on">수익률</button><button data-m="x">기준 대비</button></div></div>'
+            f'<div class="sect"><table class="sec" data-sort="1M"><thead><tr><th class="sn">섹터</th><th class="px">현재가</th>{head}<th class="br"></th></tr></thead>'
+            f'<tbody>{"".join(tr)}</tbody></table></div>'
+            f'<div class="panel dp secc" data-id="{cid}" data-p="1Y"><div class="dph"><span class="scn"></span><div class="per sm">{pers}</div></div>'
+            f'<div class="plot" data-h="230"></div></div></div>')
+    return "".join(out)
+
+
+# ----- 주요 이슈 -----
+SUM_ITEMS = [("코스피", "KOSPI", "level", 2), ("코스닥", "KOSDAQ", "level", 2), ("S&P 500", "SPX", "level", 2), ("나스닥", "NASDAQ", "level", 2),
+             ("국고 3년", "KR3Y", "rate", 3), ("국고 10년", "KR10Y", "rate", 3), ("美국채 10년", "US10Y", "rate", 2),
+             ("원/달러", "USDKRW", "fx", 1), ("원/100엔", "JPYKRW", "fx", 2), ("WTI", "WTI", "level", 2), ("금", "GOLD", "level", 1),
+             ("비트코인", "BTC", "level", 0), ("VIX", "VIX", "vix", 2)]
+
+
+def _move(s, kind):
+    """전일 대비 변화와 '최근 1년 중 몇 번째로 큰 변동인지'"""
+    s = s.dropna()
+    if len(s) < 30:
+        return None
+    ch = (s.diff() if kind in ("rate", "vix", "fx") else s.pct_change()).dropna()
+    yr = ch[ch.index > ch.index[-1] - pd.Timedelta(days=365)]
+    c = ch.iloc[-1]
+    note = ""
+    if len(yr) > 100 and c != 0:
+        same = yr[np.sign(yr) == np.sign(c)]
+        rank = int((same.abs() >= abs(c)).sum())
+        if rank == 1:
+            note = "1년 내 최대 " + ("상승" if c > 0 else "하락")
+        elif rank <= 3:
+            note = f"1년 내 {rank}번째 " + ("상승폭" if c > 0 else "하락폭")
+        elif (yr.abs() >= abs(c)).mean() <= 0.05:
+            note = "1년 중 상위 5% 변동"
+    return s.iloc[-1], c, s.index[-1], note
+
+
+def summary_html(d):
+    tiles, notes = [], []
+    for name, key, kind, dec in SUM_ITEMS:
+        m = _move(d.get(key, pd.Series(dtype=float)), kind)
+        if not m:
+            continue
+        v, c, when, note = m
+        if kind == "rate":
+            val, chg = f"{v:.{dec}f}%", f"{c * 100:+.1f}bp"
+        elif kind == "fx":
+            val, chg = f"{v:,.{dec}f}", f"{c:+,.{dec}f}원"
+        elif kind == "vix":
+            val, chg = f"{v:.2f}", f"{c:+.2f}p"
+        else:
+            val, chg = f"{v:,.{dec}f}", f"{c * 100:+.2f}%"
+        cls = "up" if c > 0 else "dn" if c < 0 else ""
+        sm = f"<small>{note}</small>" if note else ""
+        tiles.append(f'<div class="sm1{" hot" if note else ""}"><span>{name}<i>{when:%m.%d}</i></span><b>{val}</b><em class="{cls}">{chg}</em>{sm}</div>')
+        if note:
+            notes.append(f"{name} {chg} — {note}")
+    fg = []
+    for key, nm in (("FG_US", "美 공포탐욕"), ("FG_KR", "韓 공포탐욕"), ("FG_BTC", "코인 공포탐욕")):
+        x = d.get(key, pd.Series(dtype=float)).dropna()
+        if len(x):
+            fg.append(f'<span>{nm} <b class="{_fg_cls(x.iloc[-1])}">{x.iloc[-1]:.0f} {fg_label(x.iloc[-1])}</b></span>')
+    return tiles, notes, fg
+
+
+def issues_html(d):
+    tiles, notes, fg = summary_html(d)
+    news = d.get("_NEWS") or {}
+    cards = []
+    for key, name, _ in NEWS_CATS:
+        blk = ""
+        for w in ("1d", "7d"):
+            items = (news.get(key) or {}).get(w) or []
+            li = []
+            for j, it in enumerate(items):
+                t = dt.datetime.fromtimestamp(it["ts"], KST).strftime("%m.%d %H:%M") if it.get("ts") else ""
+                more = "".join(f'<a href="{_attr(l)}" target="_blank" rel="noopener">{_esc(tt)}<small>{_esc(sr)}</small></a>' for tt, l, sr in it.get("more", []))
+                badge = f'<span class="nb{" big" if it["ns"] >= 5 else ""}">{it["ns"]}개 언론 · {it["n"]}건</span>' if it["n"] > 1 else ""
+                relb = '<button class="rel">관련 기사 ▾</button>' if more else ""
+                reld = f'<div class="rl" hidden>{more}</div>' if more else ""
+                li.append(f'<li><a class="h" href="{_attr(it["link"])}" target="_blank" rel="noopener"><span class="rk">{j + 1}</span>{_esc(it["title"])}</a>'
+                          f'<div class="meta">{badge}<span>{_esc(it["src"])} · {t}</span>{relb}</div>{reld}</li>')
+            body = "".join(li) or '<li class="na">수집된 기사가 없습니다.</li>'
+            blk += f'<ol class="nl" data-w="{w}"{"" if w == "1d" else " hidden"}>{body}</ol>'
+        cards.append(f'<div class="panel nc"><div class="ph"><div class="pt">{name}</div></div>{blk}</div>')
+    note_html = "".join(f"<li>{_esc(n)}</li>" for n in notes) or "<li>최근 1년 기준으로 특별히 큰 변동은 없었습니다.</li>"
+    return (f'<section id="issue"><div class="sh"><div><div class="en">MARKET BRIEF</div><h2>주요 이슈<small>최근 거래일 변동 · 분야별 많이 보도된 뉴스(주요 언론 기준)</small></h2></div>'
+            f'<div class="per" id="nwin"><button data-w="1d" class="on">오늘</button><button data-w="7d">이번 주</button></div></div>'
+            f'<div class="panel smp"><div class="smg">{"".join(tiles)}</div><div class="smn"><div><b>눈에 띄는 변동</b><ul>{note_html}</ul></div>'
+            f'<div class="fgl">{"".join(fg)}</div></div></div>'
+            f'<div class="grid g3 ncs">{"".join(cards)}</div></section>')
+
+
+# ----- 주간 캘린더 -----
+def _detail_tpl(i, e):
+    """일정 상세(표·차트) — 목록·주간 보기에서 같이 쓰도록 <template>로 한 번만 넣음"""
+    wd = "월화수목금토일"
+    kv = "".join(f"<tr><td>{_esc(a)}</td><td>{_esc(b)}</td><td>{_esc(c)}</td></tr>" for a, b, c in e.get("rows", []))
+    h = e.get("rows_hdr", ["항목", "값", "비고"])
+    per = e.get("per", "3Y")
+    charts = "".join(f'<div class="panel dp" data-id="cal_{i}_{j}" data-p="{per}"><div class="dph"><span>{_esc(ch[0][1])}</span>'
+                     f'<div class="per sm">' + "".join(f'<button data-v="{o}"{" class=on" if o == per else ""}>{o.replace("Y", "년")}</button>' for o in ("1Y", "3Y", "5Y")) +
+                     f'</div></div><div class="plot" data-h="190"></div></div>' for j, ch in enumerate(e.get("charts", [])))
+    tm = "시간 미정" if e.get("notime") else f'{e["t"]:%H:%M}'
+    fc = f' · 예상 <b>{_esc(e["fc"])}</b>' if e.get("fc") else ""
+    return (f'<template id="cd_{i}"><div class="dwt"><small>{e["t"]:%m.%d}({wd[e["t"].weekday()]}) {tm} · {_esc(e["cty"])}</small>'
+            f'<b>{_esc(e["name"])}</b><span>{_esc(e.get("tag") or "")}{fc}</span></div>'
+            f'<div class="detw"><table class="kv"><thead><tr><th>{h[0]}</th><th>{h[1]}</th><th>{h[2]}</th></tr></thead>'
+            f'<tbody>{kv}</tbody></table><div class="dcharts">{charts}</div></div></template>')
+
+
+def calendar_week_html(ev):
+    wd = "월화수목금토일"
+    code = {"미국": "US", "한국": "KR", "중국": "CN", "일본": "JP", "유로": "EU"}
+    start = TODAY - dt.timedelta(days=TODAY.weekday())
+    if TODAY.weekday() >= 5:  # 주말에는 다음 주부터
+        start += dt.timedelta(days=7)
+    lab = ["이번 주", "다음 주", "2주 후", "3주 후"]
+    tabs, weeks = [], []
+    for w in range(4):
+        ws = start + dt.timedelta(days=7 * w)
+        items = [(i, e) for i, e in enumerate(ev) if ws <= e["t"].date() < ws + dt.timedelta(days=7)]
+        if w == 3 and not items:
+            break
+        name = (lab[1:] + ["4주 후"] if TODAY.weekday() >= 5 else lab)[w]
+        tabs.append(f'<button data-w="{w}"{" class=on" if w == 0 else ""}>{name}<small>{ws:%m.%d}~{ws + dt.timedelta(days=4):%m.%d} · {len(items)}건</small></button>')
+        days = []
+        has_wkend = any(e["t"].weekday() >= 5 for _, e in items)
+        for k in range(7 if has_wkend else 5):
+            dd = ws + dt.timedelta(days=k)
+            its = [(i, e) for i, e in items if e["t"].date() == dd]
+            chips = ""
+            for kind, kl in (("macro", "지표"), ("earn_kr", "국내 실적"), ("earn_us", "해외 실적")):
+                g = [x for x in its if x[1].get("kind", "macro") == kind]
+                g.sort(key=(lambda x: (x[1]["t"], -x[1]["imp"])) if kind == "macro" else (lambda x: (-x[1]["imp"], x[1]["t"])))
+                if not g:
+                    continue
+                lim = 99 if kind == "macro" else 5
+                cc = ""
+                for n, (i, e) in enumerate(g):
+                    x = bool(e.get("rows") or e.get("charts"))
+                    tg = "button" if x else "div"
+                    tm = "" if e.get("notime") else f'<span class="t">{e["t"]:%H:%M}</span>'
+                    c2 = code.get(e["cty"], e["cty"])
+                    cy = f'<span class="f {c2}">{c2}</span>' if kind == "macro" else ""
+                    fc = f'<b>{_esc(e["fc"])}</b>' if e.get("fc") else ""
+                    attrs = (f' data-i="{i}"' if x else "") + (' data-more="1"' if n >= lim else "")
+                    cc += f'<{tg} class="cp i{e["imp"]}{" x" if x else ""}"{attrs}>{tm}{cy}<span class="nm">{_esc(e["name"])}</span>{fc}</{tg}>'
+                more = f'<button class="cmore">+{len(g) - lim}건 더</button>' if len(g) > lim else ""
+                chips += f'<div class="cg {kind}"><div class="cgh">{kl} <span>{len(g)}</span></div>{cc}{more}</div>'
+            cls = " today" if dd == TODAY else " past" if dd < TODAY else ""
+            tag = "<em>오늘</em>" if dd == TODAY else ""
+            days.append(f'<div class="wdc{cls}"><div class="wdh">{dd:%m.%d} <span>{wd[dd.weekday()]}</span>{tag}</div>{chips or "<div class=emp>일정 없음</div>"}</div>')
+        weeks.append(f'<div class="wk{" w7" if has_wkend else ""}" data-w="{w}"{"" if w == 0 else " hidden"}>{"".join(days)}</div>')
+    tpl = "".join(_detail_tpl(i, e) for i, e in enumerate(ev) if e.get("rows") or e.get("charts"))
+    return (f'<div class="cwv"><div class="ctl"><div class="wtabs">{"".join(tabs)}</div>'
+            f'<div class="cfl"><button data-k="macro" class="on">경제지표</button><button data-k="earn_kr" class="on">국내 실적</button>'
+            f'<button data-k="earn_us" class="on">해외 실적</button></div></div><div class="wks">{"".join(weeks)}</div></div>{tpl}'
+            '<div id="drw" hidden><div class="dbg"></div><div class="dbox"><button class="dx" aria-label="닫기">×</button><div class="dc"></div></div></div>')
+
+
 TICKER = [("코스피", "KOSPI", 2, "level"), ("코스닥", "KOSDAQ", 2, "level"), ("S&P 500", "SPX", 2, "level"),
           ("나스닥", "NASDAQ", 2, "level"), ("원/달러", "USDKRW", 1, "level"), ("원/100엔", "JPYKRW", 2, "level"),
           ("국고 10년", "KR10Y", 3, "rate"), ("美국채 10년", "US10Y", 2, "rate"), ("VIX", "VIX", 2, "level"), ("WTI", "WTI", 2, "level"),
@@ -1543,6 +2068,7 @@ def build_html(d, ev, status=None):
     econ = [card_html(c[0], charts[c[0]], stats[c[0]], 200, "econ") for c in ECON_CARDS]
     sent = [card_html(c[0], charts[c[0]], stats[c[0]], 200, "market") for c in SENT_LINE] + \
            [card_html(c[0], charts[c[0]], stats[c[0]], 170, "gauge") for c in SENT_FG]
+    sectors = sector_html(d, charts, data)
     exp = [card_html("ex_" + hs, charts["ex_" + hs], stats["ex_" + hs], 180, "econ") for _, hs in EXPORT_ITEMS]
     wd = "월화수목금토일"
     fails = ", ".join(f"{k}({v})" for k, v in (status or {}).items())
@@ -1551,18 +2077,26 @@ def build_html(d, ev, status=None):
 <header class="hd"><div class="in"><div class="logo">PB</div><h1>Market Monitor<span>금리 · 환율 · 자산 · 경제지표 · 수출</span></h1>
 <div class="rt"><span class="live">{TODAY:%Y.%m.%d}({wd[TODAY.weekday()]}) {NOW:%H:%M} 기준</span><button class="thm" id="thm">화면 전환</button></div></div></header>
 <div class="tk"><div class="in">{ticker_html(d)}</div></div>
-<div class="nav"><div class="in"><a href="#rates">금리</a><a href="#fx">환율</a><a href="#risk">주식·원자재·코인</a><a href="#sent">시장 심리</a><a href="#cal">주요 일정</a><a href="#econ">경제지표</a><a href="#exp">품목별 수출</a></div></div>
+<div class="nav"><div class="in"><a href="#issue">주요 이슈</a><a href="#rates">금리</a><a href="#fx">환율</a><a href="#risk">주식·원자재·코인</a><a href="#sector">섹터</a><a href="#sent">시장 심리</a><a href="#cal">주요 일정</a><a href="#econ">경제지표</a><a href="#exp">품목별 수출</a></div></div>
 <main class="wrap">
-{section("RATES", "rates", "금리", "국채 3·10·30년 / 점선 기준금리", L, "30Y", "g2", rates)}
+{issues_html(d)}
+<section id="rates" data-p="30Y"><div class="sh"><div><div class="en">RATES</div><h2>금리<small>만기를 골라 보기 / 점선 기준금리</small></h2></div>
+<div class="shr"><span class="lb">만기</span><div class="per tns"><button data-t="3">3년</button><button data-t="10" class="on">10년</button><button data-t="30">30년</button></div><span class="lb">기간</span>{seg(L)}</div></div>
+<div class="grid g2">{"".join(rates)}</div></section>
 {section("FX", "fx", "환율", "원화 기준 / 원·헤알 = 원·달러 ÷ 달러·헤알", L, "30Y", "g3", fx)}
 {section("EQUITY · COMMODITY · CRYPTO", "risk", "주식 · 원자재 · 코인", "종가 기준", L, "30Y", "g3", risk)}
+<section id="sector"><div class="sh"><div><div class="en">SECTORS</div><h2>섹터별 강세<small>대표 섹터 ETF 수익률 · 기간 제목을 누르면 정렬 · 줄을 누르면 가격 추이(시작=100)</small></h2></div></div>
+<div class="grid g2">{sectors}</div></section>
 {section("SENTIMENT", "sent", "시장 심리", "VIX · 공포탐욕 지수(0 극단적 공포 ~ 100 극단적 탐욕)", ["1Y", "3Y", "5Y", "10Y", "30Y"], "3Y", "g4", sent)}
-<section id="cal"><div class="sh"><div><div class="en">CALENDAR</div><h2>향후 3주 주요 일정<small>한국시간 기준 · 줄을 누르면 상세(이전값·컨센서스·차트)가 펼쳐집니다</small></h2></div></div>{calendar_html(ev)}</section>
+<section id="cal"><div class="sh"><div><div class="en">CALENDAR</div><h2>향후 3주 주요 일정<small>한국시간 기준 · 일정을 누르면 상세(이전값·컨센서스·차트)</small></h2></div>
+<div class="per" id="cview"><button data-v="week" class="on">주간 캘린더</button><button data-v="list">목록</button></div></div>
+<div id="cv_week">{calendar_week_html(ev)}</div><div id="cv_list" hidden>{calendar_html(ev)}</div></section>
 {section("MACRO", "econ", "경제지표", "월간 발표치", ["1Y", "3Y", "5Y", "10Y"], "5Y", "g4", econ)}
 {section("EXPORTS", "exp", "품목별 수출", "관세청 HS 4단위, 억 달러 / 막대 월별 · 선 12개월 평균", ["3Y", "5Y", "10Y"], "10Y", "g4", exp)}
-<div class="note">출처: 한국은행 ECOS, FRED(세인트루이스 연준), Yahoo Finance, 일본 재무성, 브라질 중앙은행·국고청, 관세청, ForexFactory, Nasdaq(미국 실적·EPS 컨센서스), KRX KIND(국내 실적발표 일정), 네이버 금융(국내 실적 컨센서스, FnGuide 제공), CNN(Fear & Greed), StockHub(한국 공포탐욕), alternative.me(Crypto Fear & Greed).
+<div class="note">출처: 한국은행 ECOS, FRED(세인트루이스 연준), Yahoo Finance, 일본 재무성, 브라질 중앙은행·국고청, 관세청, ForexFactory, Nasdaq(미국 실적·EPS 컨센서스), ANBIMA(브라질 국채 유통금리), Google 뉴스(주요 이슈), Yahoo Finance(섹터 ETF), KRX KIND(국내 실적발표 일정), 네이버 금융(국내 실적 컨센서스, FnGuide 제공), CNN(Fear & Greed), StockHub(한국 공포탐욕), alternative.me(Crypto Fear & Greed).
 韓 공포·탐욕 지수는 StockHub(stockhub.kr) 공개값(모멘텀·주가강도·시장폭·변동성·안전자산 5개 지표 가중합). 출처가 최근 30일만 제공해 매일 실행 시 기록을 누적함.
-미국 30년물은 2002~2006년 발행 중단으로 해당 기간 공백. 브라질 국채는 Tesouro Direto 고정금리 이표채(NTN-F) 중 잔존 10년에 가장 가까운 종목(2000년대 초반은 단기물만 존재).
+미국 30년물은 2002~2006년 발행 중단으로 해당 기간 공백. 브라질 국채는 고정금리 이표채(NTN-F) 중 잔존 10년에 가장 가까운 종목 — 과거는 Tesouro Direto 공시, 최근은 ANBIMA 유통시장 지표금리(2000년대 초반은 단기물만 존재).
+주요 이슈의 뉴스는 구글 뉴스 검색 결과를 제목 유사도로 묶어 보도한 언론사가 많은 순으로 정렬(제목을 누르면 기사 원문). 섹터 ETF 수익률은 종가 기준이며 분배금 미반영.
 금은 COMEX 선물 근월물. 품목별 수출은 HS 4단위 근사치로 산업부 품목 분류와 다를 수 있음(디스플레이 HS 8524는 2022년 신설). ▲ 상승 / ▼ 하락. 美 지표 '≈x.x% (추정)'은 시장 전월비 예상치를 계절조정 지수에 적용해 계산한 전년비 추정치로, 공식 컨센서스가 아님.
 {("수집 실패·캐시 사용: " + fails) if fails else ""}</div>
 </main>"""
