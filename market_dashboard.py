@@ -36,6 +36,8 @@ import numpy as np
 import pandas as pd
 import requests
 
+import kr_screener
+
 warnings.filterwarnings("ignore")
 
 # =====================================================================
@@ -729,6 +731,13 @@ def fetch_all():
         print(f"  10일 수출 속보 {len(raw['_EXP10'])}건")
     except Exception as e:  # noqa
         print("  [실패] 10일 수출 속보:", e); raw["_EXP10"] = PREV_DATA.get("_EXP10") or []
+    print("수집: 국내주식 스크리너")
+    try:
+        raw["_SCR"], raw["_SCR_CH"] = kr_screener.run(PREV_DATA.get("_SCR"))
+    except Exception as e:  # noqa
+        print("  [실패] 스크리너:", str(e)[:80], "(이전 결과 사용)")
+        raw["_SCR"], raw["_SCR_CH"] = PREV_DATA.get("_SCR"), {}
+        status["스크리너"] = "전일값" if raw["_SCR"] else "실패"
     try:
         raw["_NEWS"] = fetch_news()
     except Exception as e:  # noqa
@@ -2432,6 +2441,7 @@ def build_html(d, ev, status=None):
     sent = [card_html(c[0], charts[c[0]], stats[c[0]], 200, "market") for c in SENT_LINE] + \
            [card_html(c[0], charts[c[0]], stats[c[0]], 170, "gauge") for c in SENT_FG]
     sectors = sector_html(d, charts, data)
+    kr_screener.attach(d.get("_SCR"), d.get("_SCR_CH"), charts, data, pack)
     exp = [card_html("ex_" + hs, charts["ex_" + hs], stats["ex_" + hs], 180, "econ") for _, hs in EXPORT_ITEMS]
     wd = "월화수목금토일"
     fails = ", ".join(f"{k}({v})" for k, v in (status or {}).items())
@@ -2440,7 +2450,7 @@ def build_html(d, ev, status=None):
 <header class="hd"><div class="in"><div class="logo">PB</div><h1>Market Monitor<span>금리 · 환율 · 자산 · 경제지표 · 수출</span></h1>
 <div class="rt"><span class="live">{TODAY:%Y.%m.%d}({wd[TODAY.weekday()]}) {NOW:%H:%M} 기준</span><button class="thm" id="thm">화면 전환</button></div></div></header>
 <div class="tk"><div class="in">{ticker_html(d)}</div></div>
-<div class="nav"><div class="in"><a href="#issue">주요 이슈</a><a href="#rates">금리</a><a href="#fx">환율</a><a href="#risk">주식·원자재·코인</a><a href="#sector">섹터</a><a href="#sent">시장 심리</a><a href="#cal">주요 일정</a><a href="#econ">경제지표</a><a href="#exp">품목별 수출</a></div></div>
+<div class="nav"><div class="in"><a href="#issue">주요 이슈</a><a href="#rates">금리</a><a href="#fx">환율</a><a href="#risk">주식·원자재·코인</a><a href="#sector">섹터</a><a href="#screen">종목 스크리너</a><a href="#sent">시장 심리</a><a href="#cal">주요 일정</a><a href="#econ">경제지표</a><a href="#exp">품목별 수출</a></div></div>
 <main class="wrap">
 {issues_html(d)}
 <section id="rates" data-p="30Y"><div class="sh"><div><div class="en">RATES</div><h2>금리<small>만기를 골라 보기 / 점선 기준금리</small></h2></div>
@@ -2450,6 +2460,7 @@ def build_html(d, ev, status=None):
 {section("EQUITY · COMMODITY · CRYPTO", "risk", "주식 · 원자재 · 코인", "종가 기준", L, "30Y", "g3", risk)}
 <section id="sector"><div class="sh"><div><div class="en">SECTORS</div><h2>섹터별 강세<small>대표 섹터 ETF 수익률 · 기간 제목을 누르면 정렬 · 섹터를 누르면 구성 상위 5종목과 가격 추이(시작=100)</small></h2></div></div>
 <div class="grid g2">{sectors}</div></section>
+{kr_screener.html_section(d.get("_SCR"))}
 {section("SENTIMENT", "sent", "시장 심리", "VIX · 공포탐욕 지수(0 극단적 공포 ~ 100 극단적 탐욕)", ["1Y", "3Y", "5Y", "10Y", "30Y"], "3Y", "g4", sent)}
 <section id="cal"><div class="sh"><div><div class="en">CALENDAR</div><h2>향후 3주 주요 일정<small>한국시간 기준 · 일정을 누르면 상세(이전값·컨센서스·차트)</small></h2></div>
 <div class="per" id="cview"><button data-v="week" class="on">주간 캘린더</button><button data-v="list">목록</button></div></div>
@@ -2458,7 +2469,7 @@ def build_html(d, ev, status=None):
 {macro_ov}<div class="grid g4">{"".join(econ)}</div></section>
 <section id="exp" data-p="10Y"><div class="sh"><div><div class="en">EXPORTS</div><h2>수출<small>10일 단위 속보(관세청 잠정치) · 품목별 월간(HS 4단위, 억 달러 / 막대 월별 · 선 12개월 평균)</small></h2></div>{seg(["3Y", "5Y", "10Y"])}</div>
 {exp10_html(d.get("_EXP10") or [])}<div class="grid g4">{"".join(exp)}</div></section>
-<div class="note">출처: 한국은행 ECOS, FRED(세인트루이스 연준), Yahoo Finance, 일본 재무성, 브라질 중앙은행·국고청, 관세청, ForexFactory, Nasdaq(미국 실적·EPS 컨센서스), ANBIMA(브라질 국채 유통금리), Google 뉴스(주요 이슈), Yahoo Finance(섹터 ETF·미국 ETF 구성종목), 네이버 증권(국내 ETF 구성종목), KRX KIND(국내 실적발표 일정), 네이버 금융(국내 실적 컨센서스, FnGuide 제공), CNN(Fear & Greed), StockHub(한국 공포탐욕), alternative.me(Crypto Fear & Greed).
+<div class="note">출처: 한국은행 ECOS, FRED(세인트루이스 연준), Yahoo Finance, 일본 재무성, 브라질 중앙은행·국고청, 관세청, ForexFactory, Nasdaq(미국 실적·EPS 컨센서스), ANBIMA(브라질 국채 유통금리), Google 뉴스(주요 이슈), Yahoo Finance(섹터 ETF·미국 ETF 구성종목), 네이버 증권(국내 ETF 구성종목), KRX KIND(국내 실적발표 일정), 네이버 금융(국내 실적 컨센서스·종목 스크리너 수급·목표주가, FnGuide 제공), CNN(Fear & Greed), StockHub(한국 공포탐욕), alternative.me(Crypto Fear & Greed).
 韓 공포·탐욕 지수는 StockHub(stockhub.kr) 공개값(모멘텀·주가강도·시장폭·변동성·안전자산 5개 지표 가중합). 출처가 최근 30일만 제공해 매일 실행 시 기록을 누적함.
 미국 30년물은 2002~2006년 발행 중단으로 해당 기간 공백. 브라질 국채는 고정금리 이표채(NTN-F) 중 잔존 10년에 가장 가까운 종목 — 과거는 Tesouro Direto 공시, 최근은 ANBIMA 유통시장 지표금리(2000년대 초반은 단기물만 존재).
 주요 이슈의 뉴스는 구글 뉴스 검색 결과를 제목 유사도로 묶어 보도한 언론사가 많은 순으로 정렬(제목을 누르면 기사 원문). 섹터 ETF 수익률은 종가 기준이며 분배금 미반영.
@@ -2469,8 +2480,8 @@ def build_html(d, ev, status=None):
     return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Market Monitor {TODAY:%m/%d}</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
-<style>{CSS}</style></head><body>{body}
-<script>const _P={payload};const CH=_P.CH,DATA=_P.DATA;{JS}</script></body></html>"""
+<style>{CSS}{kr_screener.CSS}</style></head><body>{body}
+<script>const _P={payload};const CH=_P.CH,DATA=_P.DATA;{JS}{kr_screener.JS}</script></body></html>"""
 
 
 # =====================================================================
