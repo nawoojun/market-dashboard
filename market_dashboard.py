@@ -413,6 +413,70 @@ def fetch_etf(sym):
     return s.dropna().groupby(level=0).last().sort_index()
 
 
+_YH = {}
+
+
+def _yahoo_crumb():
+    if "c" not in _YH:
+        try:
+            S.get("https://fc.yahoo.com", timeout=20)
+        except Exception:
+            pass
+        _YH["c"] = S.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=20).text.strip()
+    return _YH["c"]
+
+
+def fetch_us_holdings(sym):
+    """미국 ETF 상위 구성종목(Yahoo Finance)"""
+    js = S.get(f"https://query2.finance.yahoo.com/v10/finance/quoteSummary/{sym}",
+               params={"modules": "topHoldings", "crumb": _yahoo_crumb()}, timeout=30).json()
+    h = js["quoteSummary"]["result"][0]["topHoldings"]["holdings"]
+    return [[x.get("holdingName") or x["symbol"], round(x["holdingPercent"]["raw"] * 100, 2), x.get("symbol", "")] for x in h[:5]]
+
+
+def fetch_kr_holdings(code):
+    """국내 ETF 상위 구성종목 — ① 네이버 증권 모바일 API ② 네이버 금융 PC 화면"""
+    hdr = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148", "Referer": "https://m.stock.naver.com/"}
+    try:
+        js = S.get(f"https://m.stock.naver.com/api/stock/{code}/etfAnalysis", headers=hdr, timeout=30).json()
+        lst = None
+        for k, v in js.items():
+            if isinstance(v, list) and v and isinstance(v[0], dict) and any("Weight" in kk or "weight" in kk for kk in v[0]):
+                lst = v
+                break
+        if lst:
+            out = []
+            for x in lst[:5]:
+                nm = x.get("itemName") or x.get("stockName") or x.get("name") or ""
+                w = next((x[kk] for kk in x if "eight" in kk), None)
+                cd = str(x.get("itemCode") or x.get("reutersCode") or "")
+                cd = re.sub(r"\D", "", cd)[:6] if re.match(r"^\d{6}", cd) else cd
+                out.append([nm, _ffnum(w) if w is not None else None, cd])
+            if out and out[0][0]:
+                return out
+        print("    [진단] 네이버 ETF API 키:", list(js)[:12])
+    except Exception as e:  # noqa
+        print("    [진단] 네이버 ETF API 실패:", str(e)[:60])
+    r = S.get("https://finance.naver.com/item/main.naver", params={"code": code},
+              headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0"}, timeout=30)
+    t = _decode_kr(r.content)
+    i = t.find("구성종목")
+    if i < 0:
+        raise RuntimeError("구성종목 표 없음")
+    out = []
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", t[i:i + 20000], re.S):
+        tds = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", x)).strip() for x in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr, re.S)]
+        if len(tds) >= 3 and tds[0] and re.search(r"\d", tds[-1] + tds[-2]):
+            w = next((_ffnum(x) for x in tds[1:] if "%" in x), None) or _ffnum(tds[2])
+            if w is not None and tds[0] not in ("구성종목", "종목명"):
+                out.append([tds[0], w, ""])
+        if len(out) >= 5:
+            break
+    if not out:
+        raise RuntimeError("구성종목 파싱 실패")
+    return out
+
+
 NEWS_CATS = [("kr", "국내 증시", "코스피 OR 코스닥 OR 국내증시"), ("us", "미국·해외 증시", "뉴욕증시 OR 나스닥 OR 미국증시"),
              ("rate", "금리·통화정책", "국채금리 OR 연준 OR 기준금리 OR 금통위"), ("fx", "환율", "환율 OR 원달러 OR 달러인덱스"),
              ("cmd", "원자재·코인", "국제유가 OR 금값 OR 비트코인"), ("macro", "경제지표·정책", "물가 OR CPI OR 고용지표 OR 수출 OR GDP")]
@@ -568,6 +632,9 @@ SOURCES = {
     "JTSJOL": lambda: fetch_fred("JTSJOL", ECON_START),
     "UMCSENT": lambda: fetch_fred("UMCSENT", ECON_START),
     "INDPRO": lambda: fetch_fred("INDPRO", ECON_START),
+    "AHE": lambda: fetch_fred("CES0500000003", ECON_START),
+    "T10YIE": lambda: fetch_fred("T10YIE", ECON_START),
+    "T10Y2Y": lambda: fetch_fred("T10Y2Y", ECON_START),
 }
 
 
@@ -629,6 +696,41 @@ def fetch_all():
             print("  [실패] ETF", sym, str(e)[:50])
             if (PREV_DATA.get("ETF_" + sym) or {}).get("t"):
                 raw["ETF_" + sym] = merge_prev(None, PREV_DATA, "ETF_" + sym)
+    hold = dict(PREV_DATA.get("_HOLD") or {})
+    for sym, _ in US_SECTORS[1:] + KR_SECTORS[1:]:
+        try:
+            h = fetch_kr_holdings(sym) if sym.isdigit() else fetch_us_holdings(sym)
+            hold[sym] = {"d": TODAY.strftime("%y.%m.%d"), "h": h}
+            time.sleep(0.2)
+        except Exception as e:  # noqa
+            print("  [실패] 구성종목", sym, str(e)[:60], "(이전 값 사용)" if sym in hold else "")
+    raw["_HOLD"] = hold
+    # 구성종목 주가(1년)
+    done = set()
+    for sym, v in hold.items():
+        for x in v.get("h", []):
+            code = (x[2] or "").strip()
+            if not code or code in done:
+                continue
+            done.add(code)
+            key = "STK_" + code
+            try:
+                if code.isdigit() and len(code) == 6:
+                    try:
+                        raw[key] = fetch_yahoo(code + ".KS", TODAY - dt.timedelta(days=400))
+                    except Exception:
+                        raw[key] = fetch_yahoo(code + ".KQ", TODAY - dt.timedelta(days=400))
+                else:
+                    raw[key] = fetch_yahoo(code, TODAY - dt.timedelta(days=400))
+            except Exception as e:  # noqa
+                print("  [실패] 종목 주가", code, str(e)[:50])
+                if (PREV_DATA.get(key) or {}).get("t"):
+                    raw[key] = merge_prev(None, PREV_DATA, key)
+    try:
+        raw["_EXP10"] = fetch_exp10(PREV_DATA.get("_EXP10"))
+        print(f"  10일 수출 속보 {len(raw['_EXP10'])}건")
+    except Exception as e:  # noqa
+        print("  [실패] 10일 수출 속보:", e); raw["_EXP10"] = PREV_DATA.get("_EXP10") or []
     try:
         raw["_NEWS"] = fetch_news()
     except Exception as e:  # noqa
@@ -727,6 +829,9 @@ def derive(raw):
     d["US_NFP"] = mdiff(g("PAYEMS")); d["US_UR"] = g("UNRATE")
     d["US_RS"] = mom(g("RSAFS")); d["KR_CPI_Y"] = yoy(g("KR_CPI"))
     d["BR_IPCA"] = g("BR_IPCA12")
+    d["US_AHE"] = yoy(g("AHE")); d["US_CLAIMS"] = g("ICSA") / 1000; d["US_GDP"] = g("GDPGR")
+    d["US_JOLTS"] = g("JTSJOL") / 1000; d["US_IP"] = yoy(g("INDPRO")); d["US_UMC"] = g("UMCSENT")
+    d["US_BEI"] = g("T10YIE"); d["US_CURVE"] = g("T10Y2Y")
     d["ICSA_K"] = g("ICSA") / 1000; d["JOLTS_M"] = g("JTSJOL") / 1000; d["INDPRO_Y"] = yoy(g("INDPRO"))
     d["FG_US_PROXY"] = False
     if len(g("BR10Y")):
@@ -820,9 +925,20 @@ ECON_CARDS = [  # id, 제목, [(key, 이름, 색)], 형태, 단위, 소수, 출�
     ("ec_usnfp", "美 비농업 고용 (전월대비)", [("US_NFP", "비농업 고용", RED)], "bar", "천명", 0, "FRED"),
     ("ec_usur", "美 실업률", [("US_UR", "실업률", BLUE)], "line", "%", 1, "FRED"),
     ("ec_usrs", "美 소매판매 (전월비)", [("US_RS", "소매판매", RED)], "bar", "%", 1, "FRED"),
+    ("ec_usahe", "美 시간당 임금 (전년비)", [("US_AHE", "평균 시간당 임금", RED)], "line", "%", 1, "FRED"),
+    ("ec_usclaims", "美 신규 실업수당 청구 (주간)", [("US_CLAIMS", "신규 청구", BLUE)], "line", "천건", 0, "FRED"),
+    ("ec_usjolts", "美 구인건수 (JOLTS)", [("US_JOLTS", "구인건수", RED)], "line", "백만건", 2, "FRED"),
+    ("ec_usgdp", "美 실질 GDP (전기비 연율)", [("US_GDP", "GDP 성장률", RED)], "bar", "%", 1, "FRED"),
+    ("ec_usip", "美 산업생산 (전년비)", [("US_IP", "산업생산", RED)], "bar", "%", 1, "FRED"),
+    ("ec_usumc", "美 미시간대 소비자심리", [("US_UMC", "소비자심리", BLUE)], "line", "", 1, "FRED"),
+    ("ec_usbei", "美 10년 기대인플레이션 (BEI)", [("US_BEI", "10년 BEI", RED)], "line", "%", 2, "FRED"),
+    ("ec_uscurve", "美 장단기 금리차 (10년-2년)", [("US_CURVE", "10년-2년", BLUE)], "line", "%p", 2, "FRED"),
     ("ec_krcpi", "韓 소비자물가 (전년비)", [("KR_CPI_Y", "CPI", RED)], "line", "%", 1, "한국은행"),
     ("ec_bripca", "브라질 IPCA (12개월 누적)", [("BR_IPCA", "IPCA", RED)], "line", "%", 1, "브라질 중앙은행"),
 ]
+
+
+DAILY_ECON = ("US_BEI", "US_CURVE", "US_CLAIMS")
 
 
 def card_stats(d, key, kind, dec, unit=""):
@@ -887,12 +1003,12 @@ def build_charts(d):
     for cid, title, lines, form, unit, dec, src in ECON_CARDS:
         ser = []
         for k, n, c in lines:
-            put(k, daily=False, dec=3)
+            put(k, daily=k in DAILY_ECON, dec=3)
             ser.append({"k": k, "n": n, "c": c, "w": 2.6, "bar": 1 if form == "bar" else 0})
         charts[cid] = {"title": title, "src": src, "series": ser, "dec": dec, "unit": unit, "zero": 1}
         s = d.get(lines[0][0], pd.Series(dtype=float)).dropna()
         if len(s) >= 2:
-            stats[cid] = {"last": f"{s.iloc[-1]:,.{dec}f}{unit}", "date": s.index[-1].strftime("%Y.%m"),
+            stats[cid] = {"last": f"{s.iloc[-1]:,.{dec}f}{unit}", "date": s.index[-1].strftime("%y.%m.%d" if lines[0][0] in DAILY_ECON else "%Y.%m"),
                           "prev": f"이전 {s.iloc[-2]:,.{dec}f}", "dir": int(np.sign(round(s.iloc[-1] - s.iloc[-2], 6)))}
         else:
             stats[cid] = {"last": "수집 실패", "date": "", "prev": "", "dir": 0}
@@ -1488,6 +1604,34 @@ table.sec{width:100%;border-collapse:collapse;font-size:12.5px}
 .sec td.br{width:24%;min-width:90px;position:relative;padding:0 8px}.sec td.br i{position:absolute;top:50%;height:10px;margin-top:-5px}
 .sec td.br:before{content:"";position:absolute;left:50%;top:3px;bottom:3px;border-left:1px solid var(--bd)}
 .secc{border:0;border-top:1px solid var(--bd2);border-radius:0}.secc .scn{font-weight:600;color:var(--tx)}.secc .scn small{color:var(--mute);font-weight:400}.secc .plot{padding:4px 6px 4px 0}
+.hold{border-top:1px solid var(--bd2);padding:10px 14px 8px}
+.hh{font-size:12.5px;color:var(--sub);margin-bottom:6px}.hh b{color:var(--c2);font-weight:700}.hh small{margin-left:8px;color:var(--mute);font-size:11px}
+.hold ol{list-style:none;margin:0;padding:0;display:grid;gap:4px}
+.hold li{display:grid;grid-template-columns:18px minmax(0,1.3fr) minmax(60px,1fr) 52px;align-items:center;gap:8px;font-size:12.5px}
+.hold li span{font-size:11px;font-weight:700;color:var(--mute)}.hold li em{font-style:normal;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hold li em small{color:var(--mute);font-weight:400;font-size:10.5px}.hold li i{height:8px;background:var(--bd2)}.hold li u{display:block;height:100%;background:var(--c2);opacity:.75}
+.hold li b{text-align:right;font-weight:700}.hold .na{font-size:12px;color:var(--mute)}
+.ht{width:100%;border-collapse:collapse;font-size:12.5px}.ht th{font-size:10.5px;color:var(--mute);font-weight:700;text-align:right;padding:4px 6px;border-bottom:1px solid var(--bd2);white-space:nowrap}
+.ht td{text-align:right;padding:5px 6px;border-bottom:1px solid var(--bd2);white-space:nowrap}.ht .l{text-align:left}.ht td.r{color:var(--mute);font-size:11px;width:14px}
+.ht td.l em{font-style:normal;font-weight:700}.ht td.l small{color:var(--mute);font-size:10.5px}.ht td.up{color:var(--up);font-weight:700}.ht td.dn{color:var(--dn);font-weight:700}
+.ht tbody tr[data-k]:not([data-k=""]){cursor:pointer}.ht tbody tr:hover td{background:var(--bd2)}.ht tr.sel td{background:color-mix(in srgb,var(--c2) 10%,var(--panel))}.ht td.sp{padding:0 4px;line-height:0}
+/* 경제지표 해석 */
+.mc{border-top:1px solid var(--bd2);padding:9px 14px 10px;font-size:12px;line-height:1.5;color:var(--sub)}
+.mc .mv{color:var(--tx)}.tg{display:inline-block;font-size:11px;font-weight:700;padding:0 6px;margin-right:6px;border-radius:2px;border:1px solid}
+.tg.hawk,.mo.hawk em,.mcnt .hawk{color:var(--c3);border-color:color-mix(in srgb,var(--c3) 55%,var(--panel))}.tg.dove,.mo.dove em,.mcnt .dove{color:var(--c2);border-color:color-mix(in srgb,var(--c2) 55%,var(--panel))}.tg.flat,.mo.flat em,.mcnt .flat{color:var(--sub);border-color:var(--bd)}
+.mc .mi{margin-top:4px}.mc .mi b{color:var(--tx);margin-right:4px}.mc .mn{margin-top:4px;color:var(--tx)}.mc .mn b{background:var(--fc);padding:0 3px}.mc .mh{margin-top:4px;font-size:11px;color:var(--mute)}.mc .mh b{color:var(--sub)}
+.mov{margin-bottom:10px}.mov .ph{flex-wrap:wrap;gap:8px}.mcnt{display:flex;gap:6px;flex-wrap:wrap}.mcnt span{white-space:nowrap}.mcnt span{font-size:11.5px;font-weight:700;border:1px solid;padding:1px 7px;border-radius:2px}
+.msum{padding:8px 14px;font-size:13px}.mchips{display:flex;flex-wrap:wrap;gap:6px;padding:0 14px 12px}
+.mo{font-size:12px;border:1px solid var(--bd);padding:3px 8px;border-radius:2px;background:var(--panel)}.mo em{font-style:normal;font-weight:700;margin-right:6px;border:0}
+/* 10일 수출 속보 */
+.e10{margin-bottom:10px}.e10b{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);border-top:1px solid var(--bd2)}
+.e10l{padding:10px 14px;border-right:1px solid var(--bd2)}.e10k{display:flex;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--sub)}.e10k b{color:var(--tx)}.e10k em{font-style:normal;font-weight:700}
+.e10c{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}.e10c span{font-size:12px;border:1px solid var(--bd);padding:2px 7px}.e10c span.up b{color:var(--up)}.e10c span.dn b{color:var(--dn)}
+.ebars{display:flex;align-items:flex-end;gap:4px;height:120px;padding-top:16px}.eb{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;position:relative;min-width:0}
+.eb i{display:block;width:70%;max-width:38px;min-height:2px;background:var(--up)}.eb i.dn{background:var(--dn)}.eb span{font-size:9.5px;color:var(--mute);text-align:center;line-height:1.2;margin-top:3px;white-space:nowrap}.eb b{position:absolute;top:0;font-size:10px;color:var(--sub)}
+.e10t{overflow-x:auto}.e10t table{width:100%;border-collapse:collapse;font-size:12px}.e10t th{font-size:10.5px;color:var(--mute);text-align:right;padding:6px;border-bottom:1px solid var(--bd2)}.e10t td{text-align:right;padding:5px 6px;border-bottom:1px solid var(--bd2);white-space:nowrap}
+.e10t th:first-child,.e10t td:first-child{text-align:left}.e10t a{color:var(--tx)}.e10t td.up{color:var(--up);font-weight:700}.e10t td.dn{color:var(--dn);font-weight:700}
+@media(max-width:900px){.e10b{grid-template-columns:1fr}.e10l{border-right:0}.ht .sp{display:none}}
 /* 주간 캘린더 */
 .ctl{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
 .wtabs{display:flex;gap:6px;flex-wrap:wrap}
@@ -1652,8 +1796,23 @@ function secPaint(p){const tb=p.querySelector('table.sec'),m=p.dataset.m||'a',c=
  ot.sort((a,b)=>(val(b,ci)===''?-1e9:+val(b,ci))-(val(a,ci)===''?-1e9:+val(a,ci)));bm.concat(ot).forEach(r=>tb.tBodies[0].appendChild(r));
  let mx=0;rows.forEach(r=>{const s=val(r,ci);if(s)mx=Math.max(mx,Math.abs(+s))});
  rows.forEach(r=>{const s=val(r,ci),bc=r.querySelector('td.br');if(!s){bc.innerHTML='';return}const v=+s,w=mx?Math.abs(v)/mx*50:0;bc.innerHTML=`<i style="${v>=0?'left':'right'}:50%;width:${w}%;background:var(${v>=0?'--up':'--dn'})"></i>`})}
-function secPick(p,tr){const ch=p.querySelector('.secc'),cfg=CH[ch.dataset.id];if(tr.classList.contains('bm'))return;cfg.series[1].k=tr.dataset.k;cfg.series[1].n=tr.dataset.n;
- p.querySelectorAll('tbody tr').forEach(r=>r.classList.toggle('sel',r===tr));ch.querySelector('.scn').innerHTML=`<b style="color:var(--c2)">${tr.dataset.n}</b> vs <span style="color:var(--cp)">${cfg.series[0].n}</span> <small>(시작=100)</small>`;RCS();draw(ch)}
+function pret(k,days){const D=DATA[k];if(!D||D.t.length<2)return null;const n=D.t.length-1,t0=D.t[n]-days;let i=n;while(i>0&&D.t[i-1]>=t0)i--;if(D.t[0]>t0)return null;const b=D.v[Math.max(0,i-1)];return b?(D.v[n]/b-1)*100:null}
+function spark(k){const D=DATA[k];if(!D||D.t.length<5)return'';const n=D.t.length-1,t0=D.t[n]-92;let i=D.t.findIndex(x=>x>=t0);if(i<0)i=0;const v=D.v.slice(i),mn=Math.min(...v),mx=Math.max(...v),W=90,H=24;
+ const pts=v.map((y,j)=>`${(j/(v.length-1)*W).toFixed(1)},${(H-2-(mx>mn?(y-mn)/(mx-mn):.5)*(H-4)).toFixed(1)}`).join(' ');return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}"><polyline points="${pts}" fill="none" stroke="var(${v[v.length-1]>=v[0]?'--up':'--dn'})" stroke-width="1.6"/></svg>`}
+const rc=x=>x==null?'<td>-</td>':`<td class="${x>0?'up':x<0?'dn':''}">${x>0?'+':''}${x.toFixed(1)}%</td>`;
+function secChart(p,a,b,title){const ch=p.querySelector('.secc'),cfg=CH[ch.dataset.id];cfg.series=[a,b];ch.querySelector('.scn').innerHTML=title;RCS();draw(ch)}
+function secPick(p,tr){const ch=p.querySelector('.secc'),cfg=CH[ch.dataset.id];if(tr.classList.contains('bm'))return;if(!cfg._bm)cfg._bm=cfg.series[0];
+ p.querySelectorAll('tbody tr').forEach(r=>r.classList.toggle('sel',r===tr));
+ const sym=tr.dataset.k.slice(4),H=(DATA._HOLD||{})[sym],hb=p.querySelector('.hold'),nm=tr.dataset.n;
+ const etf={k:tr.dataset.k,n:nm+' ETF',c:'--c2',w:2.6};
+ let h=`<div class="hh"><b>${nm}</b> 구성 상위 5종목<small>${H?H.d+' 기준 · 종목을 누르면 아래 차트에 주가 추이':''}</small></div>`;
+ if(H&&H.h.length){h+='<table class="ht"><thead><tr><th>#</th><th class="l">종목</th><th>비중</th><th>현재가</th><th>1주</th><th>1개월</th><th>3개월</th><th class="sp">3개월 추이</th></tr></thead><tbody>'+H.h.map((x,i)=>{const k='STK_'+x[2],D=DATA[k],px=D&&D.v.length?D.v[D.v.length-1]:null;
+   return `<tr data-k="${D?k:''}" data-n="${x[0]}"><td class="r">${i+1}</td><td class="l"><em>${x[0]}</em>${x[2]&&!/^\d/.test(x[2])?` <small>${x[2]}</small>`:''}</td><td><b>${x[1]==null?'-':x[1].toFixed(1)+'%'}</b></td><td>${px==null?'-':px.toLocaleString('ko-KR',{maximumFractionDigits:/^\d/.test(x[2])?0:2})}</td>${rc(pret(k,7))}${rc(pret(k,30))}${rc(pret(k,91))}<td class="sp">${spark(k)}</td></tr>`}).join('')+'</tbody></table>'}
+ else h+='<div class="na">구성종목 정보를 받지 못했습니다.</div>';
+ hb.innerHTML=h;
+ hb.querySelectorAll('tbody tr[data-k]').forEach(r=>{if(!r.dataset.k)return;r.onclick=()=>{hb.querySelectorAll('tbody tr').forEach(x=>x.classList.toggle('sel',x===r));
+   secChart(p,{k:tr.dataset.k,n:nm+' ETF',c:'--cp',w:1.8,dash:'5 3'},{k:r.dataset.k,n:r.dataset.n,c:'--c2',w:2.6},`<b style="color:var(--c2)">${r.dataset.n}</b> vs <span style="color:var(--cp)">${nm} ETF</span> <small>(시작=100)</small>`)}});
+ secChart(p,cfg._bm,{k:tr.dataset.k,n:nm,c:'--c2',w:2.6},`<b style="color:var(--c2)">${nm}</b> vs <span style="color:var(--cp)">${cfg._bm.n}</span> <small>(시작=100)</small>`)}
 document.querySelectorAll('.secp').forEach(p=>{const tb=p.querySelector('table.sec');
  tb.querySelectorAll('th[data-c]').forEach(th=>th.onclick=()=>{tb.dataset.sort=th.dataset.c;secPaint(p)});
  p.querySelectorAll('.mode button').forEach(b=>b.onclick=()=>{p.dataset.m=b.dataset.m;p.querySelectorAll('.mode button').forEach(x=>x.classList.toggle('on',x===b));secPaint(p)});
@@ -1740,7 +1899,7 @@ def card_html(cid, cfg, st, h, kind):
         cls = "up" if st.get("dir", 0) > 0 else "dn" if st.get("dir", 0) < 0 else ""
         head = (f'<div class="ph"><div class="pt">{_esc(cfg["title"])}<small>{_esc(cfg["src"])} · {st["date"]}</small></div>'
                 f'<div class="pv"><b>{st["last"]}</b><small class="{cls}">{_esc(st.get("prev", ""))}</small></div></div>')
-    return f'<div class="panel" data-id="{cid}">{head}<div class="body">{_legend(cfg["series"])}<div class="plot" data-h="{h}"></div></div></div>'
+    return f'<div class="panel" data-id="{cid}">{head}<div class="body">{_legend(cfg["series"])}<div class="plot" data-h="{h}"></div></div>{st.get("mc", "")}</div>'
 
 
 def section(en, sid, title, desc, opts, default, grid, cards):
@@ -1819,7 +1978,7 @@ def calendar_charts(ev, d, charts, data):
 
 
 # ----- 섹터 ETF -----
-SEC_PER = [("1D", "1일"), ("1W", "1주"), ("1M", "1개월"), ("3M", "3개월"), ("YTD", "연초"), ("1Y", "1년")]
+SEC_PER = [("1W", "1주"), ("1M", "1개월"), ("3M", "3개월"), ("6M", "6개월"), ("1Y", "1년")]
 
 
 def _ret_table(s):
@@ -1827,16 +1986,19 @@ def _ret_table(s):
     if len(s) < 5:
         return None
     e, p = s.index[-1], s.iloc[-1]
-    r = {"1D": p / s.iloc[-2] - 1}
-    for k, days in (("1W", 7), ("1M", 30), ("3M", 91), ("1Y", 365)):
+    r = {}
+    for k, days in (("1W", 7), ("1M", 30), ("3M", 91), ("6M", 182), ("1Y", 365)):
         b = asof(s, e - pd.Timedelta(days=days)) if s.index[0] <= e - pd.Timedelta(days=days) else np.nan
         r[k] = None if pd.isna(b) or not b else p / b - 1
-    py = s[s.index < pd.Timestamp(e.year, 1, 1)]
-    r["YTD"] = p / py.iloc[-1] - 1 if len(py) else None
     return {"px": p, "date": e, "r": r}
 
 
 def sector_html(d, charts, data):
+    data["_HOLD"] = d.get("_HOLD") or {}
+    for v in data["_HOLD"].values():
+        for x in v.get("h", []):
+            if x[2] and ("STK_" + x[2]) in d:
+                data["STK_" + x[2]] = pack(d["STK_" + x[2]], True, 2)
     out = []
     for cid, title, lst, src, dec in (("sec_us", "미국 섹터", US_SECTORS, "SPDR Select Sector · VanEck(반도체)", 2),
                                       ("sec_kr", "한국 섹터", KR_SECTORS, "KODEX · TIGER · PLUS ETF", 0)):
@@ -1876,7 +2038,7 @@ def sector_html(d, charts, data):
             f'<div class="per sm mode"><button data-m="a" class="on">수익률</button><button data-m="x">기준 대비</button></div></div>'
             f'<div class="sect"><table class="sec" data-sort="1M"><thead><tr><th class="sn">섹터</th><th class="px">현재가</th>{head}<th class="br"></th></tr></thead>'
             f'<tbody>{"".join(tr)}</tbody></table></div>'
-            f'<div class="panel dp secc" data-id="{cid}" data-p="1Y"><div class="dph"><span class="scn"></span><div class="per sm">{pers}</div></div>'
+            f'<div class="hold"></div><div class="panel dp secc" data-id="{cid}" data-p="1Y"><div class="dph"><span class="scn"></span><div class="per sm">{pers}</div></div>'
             f'<div class="plot" data-h="230"></div></div></div>')
     return "".join(out)
 
@@ -2033,6 +2195,189 @@ def calendar_week_html(ev):
             '<div id="drw" hidden><div class="dbg"></div><div class="dbox"><button class="dx" aria-label="닫기">×</button><div class="dc"></div></div></div>')
 
 
+# ----- 경제지표 해석(규칙 기반) -----
+# 유형: infl(물가) · kr_infl · br_infl · lab_pos(높을수록 고용 강함) · lab_neg(높을수록 고용 약함) · growth · bei · curve
+MACRO_RULE = {
+    "US_CPI": ("infl", 0.1, 2.0), "US_CCPI": ("infl", 0.1, 2.0), "US_PPI": ("infl", 0.2, None), "US_CPCE": ("infl", 0.1, 2.0),
+    "US_AHE": ("infl", 0.1, None), "KR_CPI_Y": ("kr_infl", 0.1, 2.0), "BR_IPCA": ("br_infl", 0.1, 3.0),
+    "US_NFP": ("lab_pos", 30, None), "US_JOLTS": ("lab_pos", 0.2, None), "US_UR": ("lab_neg", 0.1, None), "US_CLAIMS": ("lab_neg", 5, None),
+    "US_RS": ("growth", 0.3, None), "US_GDP": ("growth", 0.5, None), "US_IP": ("growth", 0.3, None), "US_UMC": ("growth", 2, None),
+    "US_BEI": ("bei", 0.05, None), "US_CURVE": ("curve", 0.08, None),
+}
+_TXT = {
+    "infl": {1: ("물가 재가속", "hawk", "연준 금리인하 기대 약화 → 美 국채금리·달러 상승 압력. 장기채·성장주에 부담, 원/달러 상승(원화 약세) 요인."),
+             -1: ("물가 둔화", "dove", "연준 인하 여지 확대 → 美 금리 하락·달러 약세 기대. 장기채·성장주에 우호, 원화 강세 요인."),
+             0: ("물가 횡보", "flat", "물가 경로 변화가 크지 않음 → 금리 방향은 고용·성장 지표에 더 민감.")},
+    "kr_infl": {1: ("물가 상승 확대", "hawk", "한은의 완화 전환 어려움(긴축 기조 근거) → 국고채 금리 상승 압력. 채권 가격·성장주 부담, 은행주 상대 우호."),
+                -1: ("물가 둔화", "dove", "한은 완화 여지 확대 → 국고채 금리 하락(채권 가격 상승) 기대. 채권형 상품·성장주 우호."),
+                0: ("물가 횡보", "flat", "물가가 통화정책 변수로 크게 작용하지 않는 국면 → 경기·환율 영향이 더 큼.")},
+    "br_infl": {1: ("물가 상승 확대", "hawk", "브라질 중앙은행(BCB)의 고금리 장기화 → Selic 인하 지연, 브라질 국채 금리 하락(가격 상승) 기대 후퇴. 높은 금리 수준으로 이자(캐리) 매력은 유지."),
+                -1: ("물가 둔화", "dove", "Selic 인하 기대 강화 → 브라질 국채 금리 하락(채권 가격 상승) 우호. 헤알화 방향은 재정·글로벌 달러에 좌우."),
+                0: ("물가 횡보", "flat", "Selic 경로 변화 신호 약함 → 재정 이슈와 헤알화 흐름이 더 중요.")},
+    "lab_pos": {1: ("고용 견조", "hawk", "경기 연착륙 기대(경기민감주 우호). 다만 인하 기대 후퇴로 美 금리·달러 상승 압력."),
+                -1: ("고용 둔화", "dove", "금리인하 기대 강화 → 美 금리 하락·채권 우호. 경기 둔화 우려로 경기민감주·소형주 부담."),
+                0: ("고용 무난", "flat", "고용이 예상 경로 안 → 시장 영향 제한적, 물가 지표에 더 주목.")},
+    "lab_neg": {1: ("고용 약화", "dove", "실업 증가 신호 → 금리인하 기대 강화(금리 하락·채권 우호), 경기 둔화 우려로 위험자산 변동성 확대."),
+                -1: ("고용 개선", "hawk", "노동시장 견조 → 경기 우려 완화, 다만 인하 기대 후퇴로 금리 상승 압력."),
+                0: ("고용 안정", "flat", "노동시장 큰 변화 없음 → 시장 영향 제한적.")},
+    "growth": {1: ("경기 개선", "hawk", "소비·생산 견조 → 기업이익 기대 개선(경기민감·소비재 우호). 금리 하락 폭은 제한."),
+               -1: ("경기 둔화", "dove", "성장 둔화 신호 → 방어주·채권 선호, 이익 전망 하향 위험. 금리 하락 요인."),
+               0: ("경기 보합", "flat", "성장 흐름 유지 → 시장 영향 제한적.")},
+    "bei": {1: ("기대인플레 상승", "hawk", "시장의 물가 우려 확대 → 장기 금리 상승 압력, 금·원자재·물가연동채 상대 우호."),
+            -1: ("기대인플레 하락", "dove", "물가 우려 완화 → 장기 금리 하락 여지, 장기채 우호."),
+            0: ("기대인플레 안정", "flat", "물가 기대 안정 → 연준 정책 경로 불확실성 낮음.")},
+}
+
+
+def _curve_txt(v, ch):
+    if v < 0:
+        return ("장단기 역전", "dove", "10년물이 2년물보다 낮음 → 경기 침체 경계 신호. 단기 금리인하 기대가 반영된 상태.")
+    if ch > 0:
+        return ("스티프닝(차이 확대)", "hawk" if v > 0.5 else "flat",
+                "장기 금리가 상대적으로 더 오름 → 장기채 약세 구간, 은행 예대마진 개선(은행주 우호). 역전 해소 직후는 경기 둔화와 겹친 사례가 많아 유의.")
+    if ch < 0:
+        return ("플래트닝(차이 축소)", "dove", "장기 금리가 상대적으로 덜 오르거나 더 내림 → 성장 기대 약화 신호, 장기채 상대 우호.")
+    return ("커브 안정", "flat", "장단기 금리차 변화 제한적.")
+
+
+def macro_comment(key, s, unit, dec, nxt=None):
+    """최근 발표치를 이전·최근 평균과 비교해 '판단 + 시장 영향' 문장을 만듦(규칙 기반, 참고용)"""
+    rule = MACRO_RULE.get(key)
+    s = s.dropna()
+    if not rule or len(s) < 6:
+        return None
+    typ, thr, target = rule
+    daily = len(s) > 24 and (s.index[-1] - s.index[-24]).days < 120  # 주간·일간 지표
+    v = s.iloc[-1]
+    if daily:
+        base = asof(s, s.index[-1] - pd.Timedelta(days=30))
+        if typ == "lab_neg":  # 실업수당은 4주 평균끼리 비교
+            v4 = s.iloc[-4:].mean(); base = s.iloc[-8:-4].mean()
+            ch = v4 - base
+            ref = f"4주 평균 {v4:,.{dec}f}{unit} (직전 4주 {base:,.{dec}f}{unit})"
+        else:
+            ch = v - base
+            ref = f"1개월 전 {base:,.{dec}f}{unit} 대비 {ch:+.2f}%p"
+    else:
+        avg3 = s.iloc[-4:-1].mean()
+        ch = v - avg3
+        ref = f"이전 {s.iloc[-2]:,.{dec}f}{unit} · 직전 3회 평균 {avg3:,.{dec}f}{unit}"
+    dirn = 1 if ch > thr else -1 if ch < -thr else 0
+    if typ == "curve":
+        tag, tone, impact = _curve_txt(v, dirn)
+    else:
+        tag, tone, impact = _TXT[typ][dirn]
+    if target is not None:
+        ref += f" · 목표({target:g}%) 대비 {v - target:+.1f}%p"
+    scen = ""
+    if nxt:
+        up_txt = {"infl": "금리·달러↑, 성장주 부담", "kr_infl": "국고채 금리↑", "br_infl": "Selic 인하 기대↓",
+                  "lab_pos": "인하 기대↓ 금리↑", "lab_neg": "인하 기대↑ 금리↓", "growth": "경기민감주↑ 금리↑", "bei": "장기금리↑", "curve": ""}[typ]
+        dn_txt = {"infl": "금리↓, 성장주·채권 우호", "kr_infl": "국고채 금리↓", "br_infl": "브라질 채권 우호",
+                  "lab_pos": "인하 기대↑ 금리↓", "lab_neg": "경기 안도, 금리↑", "growth": "방어주·채권 선호", "bei": "장기금리↓", "curve": ""}[typ]
+        fc = f" · 예상 <b>{_esc(nxt[1])}</b>" if nxt[1] else ""
+        sc = f" — 예상 상회 시 {up_txt} / 하회 시 {dn_txt}" if up_txt and nxt[1] else ""
+        scen = f'<div class="mn">다음 발표 {nxt[0]}{fc}{sc}</div>'
+    last = s.iloc[-6:] if not daily else s.resample("W").last().dropna().iloc[-6:]
+    fmt = "%m.%d" if daily else "%y.%m"
+    hist = " · ".join(f"{i:{fmt}} <b>{x:,.{dec}f}</b>" for i, x in last.items())
+    return {"tag": tag, "tone": tone, "html": (f'<div class="mc"><div class="mv"><span class="tg {tone}">{tag}</span>{ref}</div>'
+                                              f'<div class="mi"><b>시장 영향</b> {impact}</div>{scen}<div class="mh">최근 {hist}</div></div>')}
+
+
+def macro_overview(items):
+    if not items:
+        return ""
+    lab = {"hawk": "금리 상승 요인", "dove": "금리 하락 요인", "flat": "중립"}
+    cnt = {k: sum(1 for *_, t in items if t == k) for k in lab}
+    lean = "hawk" if cnt["hawk"] > cnt["dove"] + 1 else "dove" if cnt["dove"] > cnt["hawk"] + 1 else "flat"
+    msg = {"hawk": "최근 지표는 전반적으로 <b>물가·경기 견조</b> 쪽 → 금리인하 기대가 약해지기 쉬운 환경(금리·달러 상승, 성장주 변동성 유의).",
+           "dove": "최근 지표는 전반적으로 <b>물가·경기 둔화</b> 쪽 → 금리인하 기대가 커지기 쉬운 환경(채권 우호, 경기민감주는 선별).",
+           "flat": "지표 신호가 <b>엇갈림</b> → 개별 발표(특히 물가·고용)의 예상 대비 결과에 따라 시장 반응이 갈릴 수 있음."}[lean]
+    chips = "".join(f'<span class="mo {t}"><em>{_esc(n)}</em>{_esc(g)}</span>' for n, g, t in items)
+    return (f'<div class="panel mov"><div class="ph"><div class="pt">지표 한눈에<small>각 지표의 최근 흐름을 규칙에 따라 자동 분류한 참고용 해석입니다</small></div>'
+            f'<div class="mcnt"><span class="hawk">금리↑ 요인 {cnt["hawk"]}</span><span class="dove">금리↓ 요인 {cnt["dove"]}</span><span class="flat">중립 {cnt["flat"]}</span></div></div>'
+            f'<div class="msum">{msg}</div><div class="mchips">{chips}</div></div>')
+
+
+# ----- 10일 단위 수출 속보(관세청 잠정치, KDI 경제정보센터 게시본) -----
+def _num(x):
+    return float(x.replace(",", ""))
+
+
+def fetch_exp10(prev):
+    hist = {x["p"]: x for x in (prev or []) if isinstance(x, dict) and "p" in x}
+    pages = 1 if len(hist) >= 12 else 10
+    found = []
+    for pg in range(1, pages + 1):
+        try:
+            r = _get("https://eiec.kdi.re.kr/policy/materialList.do", params={"pg": pg, "pp": 100, "topic": "O"}, tries=2)
+        except Exception as e:  # noqa
+            print("    [참고] KDI 목록:", str(e)[:60]); break
+        t = r.text
+        for m in re.finditer(r"(\d{4})년\s*(\d{1,2})월\s*1일\s*~\s*\d{1,2}월\s*(\d{1,2})일\s*수출입\s*현황", t):
+            nums = re.findall(r"num=(\d+)", t[max(0, m.start() - 2500):m.start()])
+            if nums:
+                found.append((int(m.group(1)), int(m.group(2)), int(m.group(3)), nums[-1]))
+        if pages > 1 and found and found[-1][0] * 12 + found[-1][1] < TODAY.year * 12 + TODAY.month - 13:
+            break
+    for y, mth, dd, num in found:
+        p = f"{y}-{mth:02d}-{dd:02d}"
+        if p in hist:
+            continue
+        try:
+            html = _get("https://eiec.kdi.re.kr/policy/materialView.do", params={"num": num, "topic": "O"}, tries=2).text
+            tx = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).replace("&nbsp;", " ")
+            sg = lambda a, b: -float(a.replace("△", "").replace("-", "")) if ("△" in a or "-" in a or b == "감소") else float(a)
+            e = re.search(r"수출은\s*([\d,\.]+)\s*억\s*달러로\s*전년\s*동기\s*대비\s*(△?-?[\d\.]+)\s*%\s*(증가|감소)?", tx)
+            i = re.search(r"수입은\s*([\d,\.]+)\s*억\s*달러로\s*(?:전년\s*동기\s*대비\s*)?(△?-?[\d\.]+)\s*%\s*(증가|감소)?", tx)
+            b = re.search(r"무역수지는\s*([\d,\.]+)\s*억\s*달러\s*(흑자|적자)", tx)
+            if not e:
+                continue
+            seg = re.search(r"전년\s*동기\s*대비\s*([^。]*?수출이\s*증가[^。]*?)(?:함|했|\.)", tx)
+            items = []
+            if seg:
+                for nm, pc in re.findall(r"([가-힣A-Za-z][가-힣A-Za-z ·]{0,14}?)\s*\((△?[\d\.]+)%\)", seg.group(1)):
+                    items.append([nm.strip().lstrip("등 ").strip(), sg(pc, "")])
+            semi = re.search(r"반도체\s*\(([\d,\.]+)\s*억\s*달러\)", tx)
+            hist[p] = {"p": p, "lab": f"{y % 100}.{mth:02d} 1~{dd}일", "exp": _num(e.group(1)), "expy": sg(e.group(2), e.group(3)),
+                       "imp": _num(i.group(1)) if i else None, "impy": sg(i.group(2), i.group(3)) if i else None,
+                       "bal": (_num(b.group(1)) * (1 if b.group(2) == "흑자" else -1)) if b else None,
+                       "semi": _num(semi.group(1)) if semi else None, "items": items[:6],
+                       "url": f"https://eiec.kdi.re.kr/policy/materialView.do?num={num}&topic=O"}
+            time.sleep(0.3)
+        except Exception as ex:  # noqa
+            print("    [참고] KDI 본문:", p, str(ex)[:60])
+    return sorted(hist.values(), key=lambda x: x["p"])[-30:]
+
+
+def exp10_html(rows):
+    if not rows:
+        return ('<div class="panel e10"><div class="ph"><div class="pt">10일 단위 수출 속보<small>관세청 잠정치</small></div></div>'
+                '<div class="na" style="padding:14px">이번 실행에서 속보 자료를 받지 못했습니다.</div></div>')
+    L = rows[-1]
+    f0 = lambda x, suf="": "-" if x is None else f"{x:,.0f}{suf}"
+    fs = lambda x, suf="": "-" if x is None else f"{x:+,.0f}{suf}"
+    up = lambda x: "up" if (x or 0) > 0 else "dn" if (x or 0) < 0 else ""
+    pct = lambda x: "-" if x is None else f"{x:+.1f}%"
+    chips = "".join(f'<span class="{up(v)}">{_esc(n)} <b>{pct(v)}</b></span>' for n, v in L["items"])
+    mx = max(abs(r["expy"]) for r in rows[-12:]) or 1
+    bars = "".join(f'<div class="eb"><i class="{up(r["expy"])}" style="height:{abs(r["expy"]) / mx * 100:.0f}%"></i><span>{r["lab"].replace(" ", "<br>")}</span><b>{r["expy"]:+.0f}%</b></div>'
+                   for r in rows[-12:])
+    semi = f'<span>반도체 <b>{f0(L.get("semi"), "억$")}</b></span>' if L.get("semi") else ""
+    tr = "".join(f'<tr><td><a href="{_attr(r["url"])}" target="_blank" rel="noopener">{r["lab"]}</a></td><td>{r["exp"]:,.0f}</td><td class="{up(r["expy"])}">{pct(r["expy"])}</td>'
+                 f'<td>{f0(r["imp"])}</td><td class="{up(r["impy"])}">{pct(r["impy"])}</td>'
+                 f'<td class="{up(r["bal"])}">{fs(r["bal"])}</td><td>{f0(r.get("semi"))}</td></tr>'
+                 for r in reversed(rows[-10:]))
+    return (f'<div class="panel e10"><div class="ph"><div class="pt">10일 단위 수출 속보<small>관세청 잠정치(매월 1~10일·1~20일 기간, 11일·21일 무렵 발표) · 억 달러 · 전년 같은 기간 대비</small></div>'
+            f'<div class="pv"><b>{L["exp"]:,.0f}억$</b><small class="{up(L["expy"])}">{L["lab"]} 수출 {pct(L["expy"])}</small></div></div>'
+            f'<div class="e10b"><div class="e10l"><div class="e10k"><span>수입 <b>{f0(L["imp"], "억$")}</b> <em class="{up(L["impy"])}">{pct(L["impy"])}</em></span>'
+            f'<span>무역수지 <b class="{up(L["bal"])}">{fs(L["bal"], "억$")}</b></span>'
+            f'{semi}</div>'
+            f'<div class="e10c">{chips}</div><div class="ebars">{bars}</div></div>'
+            f'<div class="e10t"><table><thead><tr><th>기간</th><th>수출</th><th>전년비</th><th>수입</th><th>전년비</th><th>무역수지</th><th>반도체</th></tr></thead><tbody>{tr}</tbody></table></div></div></div>')
+
+
 TICKER = [("코스피", "KOSPI", 2, "level"), ("코스닥", "KOSDAQ", 2, "level"), ("S&P 500", "SPX", 2, "level"),
           ("나스닥", "NASDAQ", 2, "level"), ("원/달러", "USDKRW", 1, "level"), ("원/100엔", "JPYKRW", 2, "level"),
           ("국고 10년", "KR10Y", 3, "rate"), ("美국채 10년", "US10Y", 2, "rate"), ("VIX", "VIX", 2, "level"), ("WTI", "WTI", 2, "level"),
@@ -2060,8 +2405,28 @@ def build_html(d, ev, status=None):
     charts, data, stats = build_charts(d)
     calendar_charts(ev, d, charts, data)
     for cid in charts:
-        if cid.startswith(("ec_", "ex_")):
+        if cid.startswith(("ec_", "ex_")) and cid not in ("ec_usbei", "ec_uscurve", "ec_usclaims"):
             charts[cid]["monthly"] = 1
+    alias = {"US_CLAIMS": "ICSA", "US_GDP": "GDPGR", "US_JOLTS": "JTSJOL", "US_IP": "INDPRO", "US_UMC": "UMCSENT", "US_AHE": "PAYEMS",
+             "US_CPI": "CPIAUCSL", "US_PPI": "PPIFID", "US_CPCE": "PCEPILFE", "US_NFP": "PAYEMS", "US_UR": "UNRATE", "US_RS": "RSAFS"}
+    ov = []
+    for cid, title, lines, form, unit, dec, src in ECON_CARDS:
+        k = lines[0][0]
+        nxt = None
+        for e in ev:
+            cs = str(e.get("charts", ""))
+            if e.get("kind", "macro") == "macro" and (f"'{k}'" in cs or (alias.get(k) and f"'{alias[k]}'" in cs)):
+                nxt = (e["t"].strftime("%m.%d"), e.get("fc") or "")
+                break
+        try:
+            mc = macro_comment(k, d.get(k, pd.Series(dtype=float)), unit if unit in ("%", "%p") else "", dec, nxt)
+        except Exception as ex:  # noqa
+            print("  [참고] 해석 실패", k, ex); mc = None
+        if mc:
+            stats[cid]["mc"] = mc["html"]
+            ov.append((title.split(" (")[0], mc["tag"], mc["tone"]))
+    macro_ov = macro_overview(ov)
+    data["_EXP10"] = d.get("_EXP10") or []
     rates = [card_html(c[0], charts[c[0]], stats[c[0]], 280, "market") for c in RATE_CARDS]
     fx = [card_html(c[0], charts[c[0]], stats[c[0]], 230, "market") for c in FX_CARDS]
     risk = [card_html(c[0], charts[c[0]], stats[c[0]], 220, "market") for c in RISK_CARDS]
@@ -2085,15 +2450,17 @@ def build_html(d, ev, status=None):
 <div class="grid g2">{"".join(rates)}</div></section>
 {section("FX", "fx", "환율", "원화 기준 / 원·헤알 = 원·달러 ÷ 달러·헤알", L, "30Y", "g3", fx)}
 {section("EQUITY · COMMODITY · CRYPTO", "risk", "주식 · 원자재 · 코인", "종가 기준", L, "30Y", "g3", risk)}
-<section id="sector"><div class="sh"><div><div class="en">SECTORS</div><h2>섹터별 강세<small>대표 섹터 ETF 수익률 · 기간 제목을 누르면 정렬 · 줄을 누르면 가격 추이(시작=100)</small></h2></div></div>
+<section id="sector"><div class="sh"><div><div class="en">SECTORS</div><h2>섹터별 강세<small>대표 섹터 ETF 수익률 · 기간 제목을 누르면 정렬 · 섹터를 누르면 구성 상위 5종목과 가격 추이(시작=100)</small></h2></div></div>
 <div class="grid g2">{sectors}</div></section>
 {section("SENTIMENT", "sent", "시장 심리", "VIX · 공포탐욕 지수(0 극단적 공포 ~ 100 극단적 탐욕)", ["1Y", "3Y", "5Y", "10Y", "30Y"], "3Y", "g4", sent)}
 <section id="cal"><div class="sh"><div><div class="en">CALENDAR</div><h2>향후 3주 주요 일정<small>한국시간 기준 · 일정을 누르면 상세(이전값·컨센서스·차트)</small></h2></div>
 <div class="per" id="cview"><button data-v="week" class="on">주간 캘린더</button><button data-v="list">목록</button></div></div>
 <div id="cv_week">{calendar_week_html(ev)}</div><div id="cv_list" hidden>{calendar_html(ev)}</div></section>
-{section("MACRO", "econ", "경제지표", "월간 발표치", ["1Y", "3Y", "5Y", "10Y"], "5Y", "g4", econ)}
-{section("EXPORTS", "exp", "품목별 수출", "관세청 HS 4단위, 억 달러 / 막대 월별 · 선 12개월 평균", ["3Y", "5Y", "10Y"], "10Y", "g4", exp)}
-<div class="note">출처: 한국은행 ECOS, FRED(세인트루이스 연준), Yahoo Finance, 일본 재무성, 브라질 중앙은행·국고청, 관세청, ForexFactory, Nasdaq(미국 실적·EPS 컨센서스), ANBIMA(브라질 국채 유통금리), Google 뉴스(주요 이슈), Yahoo Finance(섹터 ETF), KRX KIND(국내 실적발표 일정), 네이버 금융(국내 실적 컨센서스, FnGuide 제공), CNN(Fear & Greed), StockHub(한국 공포탐욕), alternative.me(Crypto Fear & Greed).
+<section id="econ" data-p="5Y"><div class="sh"><div><div class="en">MACRO</div><h2>경제지표<small>최근 발표치 · 흐름 판단과 시장 영향(규칙 기반 자동 해석, 참고용)</small></h2></div>{seg(["1Y", "3Y", "5Y", "10Y"])}</div>
+{macro_ov}<div class="grid g4">{"".join(econ)}</div></section>
+<section id="exp" data-p="10Y"><div class="sh"><div><div class="en">EXPORTS</div><h2>수출<small>10일 단위 속보(관세청 잠정치) · 품목별 월간(HS 4단위, 억 달러 / 막대 월별 · 선 12개월 평균)</small></h2></div>{seg(["3Y", "5Y", "10Y"])}</div>
+{exp10_html(d.get("_EXP10") or [])}<div class="grid g4">{"".join(exp)}</div></section>
+<div class="note">출처: 한국은행 ECOS, FRED(세인트루이스 연준), Yahoo Finance, 일본 재무성, 브라질 중앙은행·국고청, 관세청, ForexFactory, Nasdaq(미국 실적·EPS 컨센서스), ANBIMA(브라질 국채 유통금리), Google 뉴스(주요 이슈), Yahoo Finance(섹터 ETF·미국 ETF 구성종목), 네이버 증권(국내 ETF 구성종목), KRX KIND(국내 실적발표 일정), 네이버 금융(국내 실적 컨센서스, FnGuide 제공), CNN(Fear & Greed), StockHub(한국 공포탐욕), alternative.me(Crypto Fear & Greed).
 韓 공포·탐욕 지수는 StockHub(stockhub.kr) 공개값(모멘텀·주가강도·시장폭·변동성·안전자산 5개 지표 가중합). 출처가 최근 30일만 제공해 매일 실행 시 기록을 누적함.
 미국 30년물은 2002~2006년 발행 중단으로 해당 기간 공백. 브라질 국채는 고정금리 이표채(NTN-F) 중 잔존 10년에 가장 가까운 종목 — 과거는 Tesouro Direto 공시, 최근은 ANBIMA 유통시장 지표금리(2000년대 초반은 단기물만 존재).
 주요 이슈의 뉴스는 구글 뉴스 검색 결과를 제목 유사도로 묶어 보도한 언론사가 많은 순으로 정렬(제목을 누르면 기사 원문). 섹터 ETF 수익률은 종가 기준이며 분배금 미반영.
