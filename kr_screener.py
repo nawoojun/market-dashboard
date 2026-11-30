@@ -254,7 +254,7 @@ def fetch_ohlcv(code, days=230):
 
 
 def _ohlcv_df(rows):
-    df = pd.DataFrame([(pd.Timestamp(a[:8]), *map(float, a[1:6])) for a in rows],
+    df = pd.DataFrame([(pd.Timestamp(str(a[0])[:8]), *map(float, a[1:6])) for a in rows],
                       columns=["d", "o", "h", "l", "c", "v"]).set_index("d").sort_index()
     df = df[~df.index.duplicated(keep="last")]
     return df[df["c"] > 0]
