@@ -92,35 +92,140 @@ _EXCL = re.compile(r"(우[A-C]?$|우\(전환\)$|스팩|SPAC|ETN|KODEX|TIGER|KBST
 # ---------------------------------------------------------------------------
 # 1. 수집
 # ---------------------------------------------------------------------------
-def fetch_universe():
-    """시가총액 순위(네이버 금융) → [(code, name, mkt, 시총억)]"""
-    out = []
-    for sosok, mkt, n in ((0, "코스피", UNIV_KOSPI), (1, "코스닥", UNIV_KOSDAQ)):
-        got = []
-        for page in range(1, 40):
-            r = _get("https://finance.naver.com/sise/sise_market_sum.naver", params={"sosok": sosok, "page": page})
+KIND = {}  # 종목코드 → (회사명, KRX 업종)
+
+
+def fetch_kind():
+    """KRX KIND 상장법인 목록(회사명·업종) — 업종·한글명 보조용"""
+    for mt in ("stockMkt", "kosdaqMkt"):
+        try:
+            r = _get("https://kind.krx.co.kr/corpgeneral/corpList.do", timeout=(10, 60),
+                     params={"method": "download", "searchType": "13", "marketType": mt})
             html = _dec(r.content)
-            rows = 0
             for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
-                m = re.search(r'href="/item/main\.naver\?code=(\d{6})"[^>]*>(.*?)</a>', tr)
-                if not m:
-                    continue
-                rows += 1
-                name = _txt(m.group(2))
                 tds = [_txt(x) for x in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
-                cap = None  # 기본 화면: N, 종목명, 현재가, 전일비, 등락률, 액면가, 시가총액, ...
-                if len(tds) > 6:
-                    cap = _num(tds[6])
-                if _EXCL.search(name):
-                    continue
-                got.append((m.group(1), name, mkt, cap))
-                if len(got) >= n:
-                    break
-            if len(got) >= n or rows == 0:
+                if len(tds) >= 4:
+                    code = next((t for t in tds[1:4] if re.fullmatch(r"\d{6}", t)), None)
+                    if code:
+                        i = tds.index(code)
+                        KIND[code] = (tds[0], tds[i + 1] if i + 1 < len(tds) else "")
+        except Exception as e:  # noqa
+            _diag("KIND", f"{mt} {str(e)[:80]}")
+    print(f"  KIND 상장법인 {len(KIND)}개")
+
+
+def _univ_mobile(mk, n):
+    """① 네이버 증권 모바일 시가총액 순위 API"""
+    out = []
+    for page in range(1, 10):
+        js = _get(f"https://m.stock.naver.com/api/stocks/marketValue/{mk}", params={"page": page, "pageSize": 100}, headers=MOB).json()
+        lst = js.get("stocks") if isinstance(js, dict) else js
+        if not lst and isinstance(js, dict):
+            lst = next((v for v in js.values() if isinstance(v, list)), [])
+        if not lst:
+            if page == 1:
+                _diag("시총API", f"{mk} 구조={str(js)[:120]}")
+            break
+        for x in lst:
+            code = str(x.get("itemCode") or x.get("code") or "")
+            name = x.get("stockName") or x.get("name") or ""
+            typ = str(x.get("stockEndType") or x.get("stockType") or "stock").lower()
+            if not re.fullmatch(r"\d{6}", code) or (typ and typ not in ("stock", "")) or _EXCL.search(name):
+                continue
+            cap = _num(x.get("marketValue"))
+            if cap and cap > 1e10:  # 원 단위로 온 경우 → 억원
+                cap /= 1e8
+            out.append((code, name, cap))
+            if len(out) >= n:
+                return out
+    return out
+
+
+def _univ_pc(sosok, n):
+    """② 네이버 금융 PC 시가총액 페이지"""
+    out = []
+    for page in range(1, 40):
+        r = _get("https://finance.naver.com/sise/sise_market_sum.naver", params={"sosok": sosok, "page": page},
+                 headers={"Referer": "https://finance.naver.com/sise/"})
+        html = _dec(r.content)
+        rows = 0
+        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
+            m = re.search(r'/item/main\.naver\?code=(\d{6})[^>]*>(.*?)</a>', tr)
+            if not m:
+                continue
+            rows += 1
+            name = _txt(m.group(2))
+            tds = [_txt(x) for x in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+            if not _EXCL.search(name):
+                out.append((m.group(1), name, _num(tds[6]) if len(tds) > 6 else None))
+            if len(out) >= n:
+                return out
+        if rows == 0:
+            if page == 1:
+                snip = re.sub(r"\s+", " ", html[:150])
+                _diag("시총PC", f"주소={r.url[:80]} 길이={len(html)} 내용={snip!r}")
+            break
+        time.sleep(0.15)
+    return out
+
+
+_YC = {}
+
+
+def _univ_yahoo(exch, n):
+    """③ Yahoo Finance 스크리너(시총 순) + KIND 한글명"""
+    if "c" not in _YC:
+        try:
+            S.get("https://fc.yahoo.com", timeout=20)
+        except Exception:
+            pass
+        _YC["c"] = S.get("https://query2.finance.yahoo.com/v1/test/getcrumb", timeout=20).text.strip()
+    out, off = [], 0
+    while len(out) < n and off < 1500:
+        body = {"size": 250, "offset": off, "sortField": "intradaymarketcap", "sortType": "DESC", "quoteType": "EQUITY",
+                "query": {"operator": "AND", "operands": [{"operator": "eq", "operands": ["region", "kr"]},
+                                                          {"operator": "eq", "operands": ["exchange", exch]}]},
+                "userId": "", "userIdType": "guid"}
+        r = S.post("https://query2.finance.yahoo.com/v1/finance/screener", params={"crumb": _YC["c"], "lang": "en-US", "region": "US"},
+                   json=body, timeout=30)
+        q = ((r.json().get("finance") or {}).get("result") or [{}])[0].get("quotes") or []
+        if not q:
+            if off == 0:
+                _diag("야후스크리너", f"{exch} {r.status_code} {r.text[:120]!r}")
+            break
+        for x in q:
+            code = str(x.get("symbol", "")).split(".")[0]
+            if not re.fullmatch(r"\d{6}", code):
+                continue
+            name = (KIND.get(code) or (None,))[0] or x.get("shortName") or code
+            if KIND and code not in KIND:
+                continue  # KIND 목록에 없는 것(ETF·우선주 등) 제외
+            if _EXCL.search(name):
+                continue
+            out.append((code, name, (x.get("marketCap") or 0) / 1e8 or None))
+            if len(out) >= n:
                 break
-            time.sleep(0.15)
-        print(f"  스크리너 대상 {mkt} {len(got)}종목")
-        out += got
+        off += 250
+    return out
+
+
+def fetch_universe():
+    """시가총액 상위 종목 → [(code, name, mkt, 시총억)] — 네이버 모바일 → 네이버 PC → Yahoo+KIND 순으로 시도"""
+    out = []
+    for mk, sosok, exch, mkt, n in (("KOSPI", 0, "KSC", "코스피", UNIV_KOSPI), ("KOSDAQ", 1, "KOE", "코스닥", UNIV_KOSDAQ)):
+        got, src = [], ""
+        for name, fn in (("네이버 모바일", lambda: _univ_mobile(mk, n)), ("네이버 PC", lambda: _univ_pc(sosok, n)),
+                         ("Yahoo+KIND", lambda: _univ_yahoo(exch, n))):
+            try:
+                got = fn()
+            except Exception as e:  # noqa
+                _diag("시총순위", f"{mkt} {name} 실패 {str(e)[:80]}")
+                got = []
+            if len(got) >= min(30, n):
+                src = name
+                break
+        print(f"  스크리너 대상 {mkt} {len(got)}종목 ({src or '실패'})")
+        out += [(c, nm, mkt, cap) for c, nm, cap in got]
     if len(out) < 50:
         raise RuntimeError(f"시가총액 순위 수집 부족({len(out)})")
     return out
@@ -203,7 +308,10 @@ def fetch_profile(code):
     """업종명 · 목표주가(평균) · 올해/내년 영업이익 추정치(억원) — 네이버 금융 종목 메인(+모바일 API 대체)"""
     out = {"sec": None, "tp": None, "op0": None, "op1": None}
     try:
-        html = _dec(_get("https://finance.naver.com/item/main.naver", params={"code": code}).content)
+        rr = _get("https://finance.naver.com/item/main.naver", params={"code": code})
+        html = _dec(rr.content)
+        if "cop_analysis" not in html and "upjong" not in html:
+            _diag("종목메인형식", f"{code} 주소={rr.url[:70]} 길이={len(html)}")
         m = re.search(r"type=upjong&(?:amp;)?no=\d+\"[^>]*>([^<]+)</a>", html)
         if m:
             out["sec"] = m.group(1).strip()
@@ -238,6 +346,8 @@ def fetch_profile(code):
                     break
     except Exception as e:  # noqa
         _diag("종목메인", f"{code} {str(e)[:80]}")
+    if out["sec"] is None and code in KIND and KIND[code][1]:
+        out["sec"] = KIND[code][1]
     if out["tp"] is None or out["sec"] is None:
         try:
             js = _get(f"https://m.stock.naver.com/api/stock/{code}/integration", headers=MOB).json()
@@ -315,6 +425,7 @@ def run(prev=None):
     t0 = time.time()
     today = dt.datetime.now(KST).date()
     tord = (pd.Timestamp(today) - pd.Timestamp("1970-01-01")).days
+    fetch_kind()
     try:
         univ = fetch_universe()
     except Exception as e:  # noqa
@@ -375,7 +486,8 @@ def run(prev=None):
                         int(row["al"] > 0), int(bool(row["vr"] and row["vr"] >= VOL_MULT))]
             rows.append(row)
             series[code] = (df, tc["ma"])
-    print(f"  스크리너: {len(rows)}종목 계산 · 실패 {fails} · {time.time() - t0:.0f}초")
+    print(f"  스크리너: {len(rows)}종목 계산 · 실패 {fails} · {time.time() - t0:.0f}초 · 수급 {sum(r['fs'] is not None for r in rows)} · "
+          f"목표가 {sum(bool(r['tp']) for r in rows)} · 업종 {sum(r['s'] != '기타' for r in rows)}")
     if not rows:
         raise RuntimeError("스크리너 결과 없음")
     # 차트: 조건을 많이 충족하고(같으면 시총 큰) 종목 위주로 CHART_MAX개
