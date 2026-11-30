@@ -439,16 +439,14 @@ def fetch_kr_holdings(code):
     hdr = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148", "Referer": "https://m.stock.naver.com/"}
     try:
         js = S.get(f"https://m.stock.naver.com/api/stock/{code}/etfAnalysis", headers=hdr, timeout=30).json()
-        lst = None
-        for k, v in js.items():
-            if isinstance(v, list) and v and isinstance(v[0], dict) and any("Weight" in kk or "weight" in kk for kk in v[0]):
-                lst = v
-                break
+        lst = js.get("etfTop10MajorConstituentAssets")
+        if not lst:  # 키 이름이 바뀐 경우: 종목명(itemName)이 들어 있는 목록을 찾음
+            lst = next((v for v in js.values() if isinstance(v, list) and v and isinstance(v[0], dict) and "itemName" in v[0]), None)
         if lst:
             out = []
             for x in lst[:5]:
                 nm = x.get("itemName") or x.get("stockName") or x.get("name") or ""
-                w = next((x[kk] for kk in x if "eight" in kk), None)
+                w = x.get("etfWeight") or next((x[kk] for kk in x if "eight" in kk), None)
                 cd = str(x.get("itemCode") or x.get("reutersCode") or "")
                 cd = re.sub(r"\D", "", cd)[:6] if re.match(r"^\d{6}", cd) else cd
                 out.append([nm, _ffnum(w) if w is not None else None, cd])
